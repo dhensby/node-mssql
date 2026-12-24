@@ -47,5 +47,6 @@ Each ADR is a short (~1 page) record of a decision we've made and *why*, intende
 - [ADR-0019: SQL type system and type tags](0019-sql-type-system.md)
 - [ADR-0020: Table-valued parameters](0020-table-valued-parameters.md) *(draft)*
 - [ADR-0021: Bulk insert / bulk load](0021-bulk-insert.md) *(draft)*
-- [ADR-0022: Per-Query lifecycle event surface](0022-per-query-event-surface.md) *(draft)*
-- [ADR-0023: `RequestRunner` — connection acquisition for `Query<T>`](0023-request-runner.md) *(draft)*
+- [ADR-0022: Per-Query lifecycle event surface](0022-per-query-event-surface.md) *(draft, targets v13.1)*
+- [ADR-0023: `RequestRunner` — connection acquisition for `Query<T>`](0023-request-runner.md)
+- [ADR-0024: Lifecycle state and idempotent settlement](0024-lifecycle-state-and-idempotent-settlement.md)

@@ -1,7 +1,7 @@
 # ADR-0023: `RequestRunner` — connection acquisition for `Query<T>`
 
-- **Status:** Draft
-- **Date:** 2026-05-06
+- **Status:** Accepted
+- **Date:** 2026-05-06 (accepted 2026-12-24)
 - **Deciders:** @dhensby
 
 ## Context
@@ -10,7 +10,7 @@
 
 - **Pool-bound `sql`** — every terminal call boils down to `pool.acquire()` → `connection.execute()` → `pool.release()`, with the release tied to the stream ending (drain, error, cancel, or break).
 - **`ReservedConn`** — `sql.acquire()` already holds one connection for the disposable's lifetime. Queries against it must use *that* connection; per-query acquire/release would re-pool through the connection the user explicitly pinned.
-- **`Transaction` / `Savepoint`** — the scope itself owns the connection from `BEGIN` through `COMMIT`/`ROLLBACK`. Every query inside the scope uses the same connection; release happens when the transaction terminates, not at each query's end.
+- **`Transaction`** — the scope itself owns the connection from `BEGIN` through `COMMIT`/`ROLLBACK`. Every query inside the scope uses the same connection; release happens when the transaction terminates, not at each query's end.
 
 [ADR-0008](0008-query-lifecycle-and-disposal.md) also notes that early termination (`break`, `.cancel()`, `AbortSignal`, `.dispose()`) must end with the connection back in the pool — none of the cancel paths can leak. That is a connection-acquisition concern, not a `Query<T>` concern.
 
@@ -33,11 +33,12 @@ interface RequestRunner {
 | Scope | Runner constructs | Acquire | Release |
 |---|---|---|---|
 | Pool-bound | wraps `Pool` | per-call (`pool.acquire(signal)`) | per-call, on stream-end (drain / error / `iter.return()`) |
-| `ReservedConn` | wraps the held `Connection` | no-op (already held) | no-op (lifetime owned by the scope) |
-| `Transaction` | wraps the tx-pinned `Connection` | no-op | no-op (release on `commit()`/`rollback()`) |
-| `Savepoint` | inherits the enclosing transaction's runner | no-op | no-op |
+| `ReservedConn` | one FIFO queue over the held `Connection` | no-op (already held) | no-op (lifetime owned by the scope) |
+| `Transaction` | the same kind of queue over its `Connection`; on a `ReservedConn`, the reserved connection's own queue | no-op | no-op (release on `commit()`/`rollback()`) |
 
-Pool-bound implementation pattern (shape only — concrete code lands with the kernel runtime):
+A savepoint is not a scope and has no runner. It is a mark in the transaction ([ADR-0006](0006-queryable-api.md)), and queries run on the transaction.
+
+Pool-bound implementation pattern (shape only):
 
 ```ts
 function poolRunner(pool: Pool): RequestRunner {
@@ -58,13 +59,21 @@ function poolRunner(pool: Pool): RequestRunner {
 }
 ```
 
-The async generator's `try/finally` is the *single place* connection release lives for the pool-bound path. Whether the consumer drains naturally, throws mid-stream, breaks early from a `for await` loop, or aborts via signal, the iterator's `return()` triggers `finally` and the connection lands back in the pool.
+The async generator's `try/finally` is the *single place* connection release lives for the pool-bound path. Whether the consumer drains naturally, throws mid-stream, breaks early from a `for await` loop, or aborts via signal, `finally` runs and the connection goes back to the pool.
 
-For scopes that already hold a connection, `run()` just delegates: `return conn.execute(req, signal)`. No async-generator wrapper, no per-call acquire/release. The runner is the seam where "I own a connection" vs "I need to acquire one" lives — and `Query<T>` doesn't have to know which side it is on.
+The runner is the seam where "I own a connection" vs "I need to acquire one" lives — and `Query<T>` doesn't have to know which side it is on.
+
+### Scopes that hold a connection share one queue
+
+A SQL Server connection serves one request at a time. A scope that holds a connection therefore puts every operation into one first-in, first-out queue: tag queries through its runner, and control operations (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE`, `ROLLBACK TO`) through an exclusive slot in the same queue. A transaction that is opened on a `ReservedConn` uses the queue of that `ReservedConn`, so nothing on the connection can overlap.
+
+- **A failed operation does not block the queue.** The next operation starts when the previous one settles, whether it succeeded or failed.
+- **The wait can be aborted.** A query that is cancelled while it waits rejects at once. It does not wait for the query ahead of it, because the caller may be the one who is reading that query's rows. The operations behind it still wait for the operation that is on the wire.
+- **The scope is checked twice.** A guard runs when the tag is called, and again when the operation's turn comes. A transaction adds its own guard to the queue that it shares. Work that was queued before the scope ended is refused with `StateError`, and never reaches a connection that the pool may already have given to another caller.
 
 ### Cancellation and signal composition
 
-`Query<T>` owns a private `AbortController` for `.cancel()` and `.dispose()` (the latter calls the former). The signal threaded into `runner.run(req, signal)` is composed from the consumer's signal (passed via the scope's `.signal()` builder method, or `defaultTimeout`-derived) and `Query<T>`'s own controller signal:
+`Query<T>` owns a private `AbortController` for `.cancel()` and `.dispose()` (the latter calls the former). The signal threaded into `runner.run(req, signal)` is composed from the consumer's signal and `Query<T>`'s own controller signal:
 
 ```ts
 const composite = signal !== undefined
@@ -72,9 +81,26 @@ const composite = signal !== undefined
   : this.#ownController.signal
 ```
 
+The consumer's signal is itself composed when there is more than one: a signal on the scope and a signal on the query both apply, and either one aborts the query ([ADR-0013](0013-cancellation-and-timeouts.md)). `defaultTimeout` applies only when there is neither.
+
 Either side firing aborts the request: an external timeout via `signal`, or an internal `.cancel()`/`.dispose()` via the controller. `AbortSignal.any` (Node 20.3+, below our minimum target per [ADR-0003](0003-runtime-targets.md)) is the load-bearing primitive — it lets us compose without managing a listener manually.
 
 The runner forwards `signal` to `pool.acquire(signal)` and to `connection.execute(req, signal)`. The pool port already specifies signal-driven cancellation ([ADR-0011](0011-pool-port.md)) and the driver port does likewise ([ADR-0010](0010-driver-port.md)). The runner is a passthrough — it does not invent its own cancellation, nor does it own timeouts. It just holds the connection-lifecycle guarantee.
+
+### Cancel ends the runner, then the connection is released
+
+An abort does two things: the driver sees the signal, and `Query<T>` calls `return()` on the runner's iterator. The second is necessary because the consumer may not be reading. A runner that is parked at a `yield` does not see an abort until something resumes it, so without `return()` the connection would stay out of the pool until the next read, which may never come.
+
+The order is fixed:
+
+1. The abort fires (`.cancel()`, `.dispose()`, a signal, or an early exit from `for await`).
+2. The runner ends. The driver's `execute()` cancels the request and waits until the server has confirmed that the request has ended.
+3. The runner's `finally` releases the connection.
+4. The query settles. `.cancel()` and `.dispose()` resolve, and a pending read rejects.
+
+Release never comes before the driver's confirmation. A connection that is released earlier would be reset, or given to the next caller, while the server is still sending the cancelled response.
+
+A cancelled query always settles as cancelled, with `AbortError` or `TimeoutError` and a `phase` ([ADR-0017](0017-error-taxonomy.md)), whatever error the driver raised because of the cancel.
 
 ### Why not put `pool.acquire` directly on `Query<T>`
 
@@ -100,6 +126,14 @@ The runner construction site for any given scope happens *once* (per scope insta
 - The runner abstraction is internal. There is no public `RequestRunner` factory the user constructs — they get queryables (the pool-bound `sql`, `await using conn = sql.acquire()`, etc.), and scopes wire runners under the hood.
 - A future feature that wants to interpose on the wire (a retry wrapper, an outbound-SQL rewriter, a per-request tracing layer) lands as a `RequestRunner` decorator without changing `Query<T>`.
 
+## Details that the implementation settled
+
+- **Name.** `RequestRunner` stays: it runs a request.
+- **`ping()` is not on the runner.** The runner runs requests. `ping()` belongs to the `Connection` port, and hooks reach it through the `Queryable` that they receive ([ADR-0011](0011-pool-port.md)).
+- **Construction.** `new Query({ runner, request, signal })` takes an options object, so new fields do not change existing callers.
+- **Scope signals.** A scope's signal and a query's signal are composed, as described above.
+- **`.rowsets()` and `iter.return()`.** The runner sees only the end of the whole request. When the consumer leaves an inner rowset early, `Query<T>` reads and discards the rest of that rowset. When the consumer leaves the outer iteration, the request is cancelled.
+
 ## Spike findings (V-1)
 
 Validated by a vertical-slice cut implementing the runner + a minimal `Query<T>` (`.then()` + `.all()` only) tested against a hand-rolled `FakeRunner` that simulates the pool-bound async-generator `try/finally` pattern:
@@ -107,16 +141,6 @@ Validated by a vertical-slice cut implementing the runner + a minimal `Query<T>`
 - The async-generator `try/finally` releases the connection on **every** consumed-stream exit path tested — natural drain (the `done` event from the runner), runner-side errors (the runner throws mid-stream), and Query-internal throws that interrupt the for-await loop (`MultipleRowsetsError` fires when a second `metadata` token arrives, and the for-await's auto-`iter.return()` propagates into the runner's `finally`). The pattern is sound.
 - `Query<T>` constructed with `{ runner, request, signal }` reads cleanly. Lazy execution is straightforward — the runner is only invoked when a terminal fires, never at construction.
 - A `FakeRunner` is a 15-line async generator yielding canned `ResultEvent[]` — zero `Pool` / `Connection` fixture surface needed to test `Query<T>` shape mapping, single-consumption, multi-rowset detection, and release-on-end.
-
-## Open questions
-
-These remain for kernel-runtime work to resolve, then refined back into this ADR before promoting to Accepted.
-
-1. **Naming.** `RequestRunner` vs `RequestExecutor` vs `QueryExecutor` vs something domain-specific. Current name is `RequestRunner` because it `run(...)`s a request; the V-1 spike found no friction with it. Revisit only if a clearer noun emerges during the round-out commits.
-2. **`ping()` on the runner.** [ADR-0011](0011-pool-port.md) specifies `sql.ping()` for `onAcquire`/`onRelease` hook bodies. V-1 confirms ping does **not** belong on `RequestRunner` — the runner's job is `run(req, signal): AsyncIterable<ResultEvent>`, not "any operation against a connection." Ping lives on `Connection` (the driver port) and surfaces through the `Queryable` wrapper that hooks receive (which holds a specific bound connection for the hook's duration). Resolved.
-3. **Construction signature.** V-1 went with `new Query({ runner, request, signal })` (options-object). Reads cleanly, extends well to additional fields (`raw`, `id`, etc.) without churning call sites. Resolved.
-4. **Per-scope signal threading.** When a `ReservedConn` exposes its own `.signal()` builder method on a query, does that signal compose with the `ReservedConn`'s own cancellation signal (if it has one), or only with the Query's controller? Touches `ReservedConn`'s scope semantics, which are defined in [ADR-0006](0006-queryable-api.md) but not yet down to signal-composition specifics. Resolve when the scope-builder runtime lands (round-out commit R-4).
-5. **Multi-rowset and `iter.return()`.** [ADR-0006](0006-queryable-api.md) distinguishes inner-break (advance past current rowset) from outer-break (cancel request) for `.rowsets()`. The runner sees only the outer iterator's `return()`; the inner-rowset advance must be handled inside `Query<T>`'s `.rowsets()` implementation, draining the current rowset's remaining rows from the runner stream before yielding the next rowset. Validate this is workable when `.rowsets()` lands (round-out commit R-2).
 
 ## Alternatives considered
 

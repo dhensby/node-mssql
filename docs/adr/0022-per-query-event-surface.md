@@ -1,7 +1,7 @@
 # ADR-0022: Per-Query lifecycle event surface (live `info` / `print` / `envChange`)
 
-- **Status:** Draft
-- **Date:** 2026-05-03
+- **Status:** Draft (targets v13.1)
+- **Date:** 2026-05-03 (revised 2026-12-24)
 - **Deciders:** @dhensby
 
 ## Context
@@ -15,11 +15,13 @@ A **live, per-query** band — react to a `PRINT` message *while a long migratio
 
 The narrow use cases:
 
-- Long-running procedure / migration scripts that emit progress via `RAISERROR WITH NOWAIT` or `PRINT`.
+- Long-running procedure / migration scripts that emit progress via `RAISERROR ... WITH NOWAIT`. (`PRINT` also works, but the server buffers its output: see *When events arrive*.)
 - Interactive debug-proc workflows (T-SQL profiling, tracing-stored-proc output rendered live).
 - Cross-acquirer correlation work that wants to react to `envChange` (e.g. detecting a `USE` mid-request).
 
 The cross-cutting `diagnostics_channel` doesn't fit because it has no public `Query` identifier and using it for per-query filtering would be an anti-pattern. `q.meta()` doesn't fit because it's post-drain only.
+
+This surface is not part of v13.0. It targets v13.1, after the `diagnostics_channel` work ([ADR-0014](0014-diagnostics.md)) and the re-executable templates ([ADR-0009](0009-stored-procedures-and-prepared-statements.md)) that it depends on. Adding it later does not break anything.
 
 This ADR specifies the per-Query event surface that closes the gap, with the listener-lifecycle interaction with `Procedure` / `PreparedStatement` resolved.
 
@@ -29,13 +31,13 @@ This ADR specifies the per-Query event surface that closes the gap, with the lis
 
 ```ts
 interface QueryEvents {
-  info:      [{ number: number; state: number; class: number; message: string; serverName?: string; procName?: string; lineNumber?: number }]
-  print:     [{ message: string }]
-  envChange: [{ type: EnvChangeType; oldValue: string; newValue: string }]
+  info:      [{ queryId: string; number: number; state: number; class: number; message: string; serverName?: string; procName?: string; lineNumber?: number }]
+  print:     [{ queryId: string; message: string }]
+  envChange: [{ queryId: string; type: EnvChangeType; oldValue?: string; newValue: string }]
 }
 ```
 
-Three events, matching the three side-channel categories `q.meta()` accumulates and `diagnostics_channel` publishes. Same shapes as the diagnostics-channel contexts ([ADR-0014](0014-diagnostics.md)) minus the `connectionId` / `queryId` correlation fields (the user has the `Query` reference, so per-event correlation IDs are redundant).
+Three events, matching the three side-channel categories `q.meta()` accumulates and `diagnostics_channel` publishes. Same shapes as the diagnostics-channel contexts ([ADR-0014](0014-diagnostics.md)) minus `connectionId`. `queryId` stays: one listener on a template receives the events of every execution, and two executions can run at the same time, so the listener needs `queryId` to tell them apart.
 
 The full node `EventEmitter` API is available (`on` / `once` / `off` / `addListener` / `removeAllListeners` etc.) typed to the events in `QueryEvents`.
 
@@ -43,10 +45,16 @@ The full node `EventEmitter` API is available (`on` / `once` / `off` / `addListe
 
 Listeners attached to a `Query<T>` persist for the **object's lifetime**:
 
-- **Raw `` sql`...` `` Query** — single-consumption per [ADR-0006](0006-queryable-api.md); listeners fire during the one terminal execution, then the Query is disposed (explicitly via `.dispose()` or implicitly via `await using` scope exit, per [ADR-0008](0008-query-lifecycle-and-disposal.md)). Disposal clears all listeners. There is no listener-leak risk because raw queries don't survive past one execution.
+- **Raw `` sql`...` `` Query** — single-consumption per [ADR-0006](0006-queryable-api.md); listeners fire during the one terminal execution, then the Query is disposed (explicitly via `.dispose()` or implicitly via `await using` scope exit, per [ADR-0008](0008-query-lifecycle-and-disposal.md)). Disposal clears all listeners, after the stream has terminated. There is no listener-leak risk because raw queries don't survive past one execution.
 - **`Procedure` / `PreparedStatement`** (re-executable, [ADR-0009](0009-stored-procedures-and-prepared-statements.md)) — listeners persist across executions. A `procedure.on('print', cb)` registered once fires for every `procedure.bind(...).run()` call until the procedure / prepared statement is disposed.
 
 The "listeners persist for the object's lifetime, disposal clears them" rule is **uniform across `Query` and its subtypes** — no inheritance lie. The earlier ADR-0007 concern that re-executable templates would force a different lifecycle was based on a different mental model (listeners as terminal-scoped); making them object-scoped keeps the shape consistent.
+
+### Derived objects inherit the listeners that exist when they are created
+
+`.bind()` and `.raw()` return a new object. The new object starts with a copy of the listeners that its parent has at that moment. A listener that is added to the parent later does not reach it, and a listener that is added to the derived object does not reach the parent. This is what makes `procedure.on('print', cb)` followed by `procedure.bind(...).run()` work, and it follows the rule that builders never change an object that already exists ([ADR-0009](0009-stored-procedures-and-prepared-statements.md)).
+
+A `once` listener is copied as a `once` listener, so it can fire once for each derived object.
 
 ### No `'error'` event — errors flow through Promise rejection
 
@@ -66,7 +74,7 @@ Listeners can be attached before any terminal fires (the lazy-execution model fr
 const proc = sql.procedure('long_migration')
 proc.on('print', ({ message }) => console.log('[migration]', message))
 
-await proc.run()                          // listener fires for every PRINT during execution
+await proc.run()                          // listener fires for every message during execution
 await proc.run()                          // same listener still active, fires again
 ```
 
@@ -75,7 +83,7 @@ For raw queries, `await using` and listener attachment compose naturally:
 ```ts
 await using q = sql`exec long_running_proc`
 q.on('print', ({ message }) => log('[proc]', message))
-await q                                   // PRINT messages fire to the listener as they arrive
+await q                                   // messages reach the listener while the rows are read
 ```
 
 ### Relationship to `q.meta()` and `diagnostics_channel`
@@ -90,11 +98,14 @@ The three surfaces continue to coexist with distinct audiences:
 
 A consumer subscribing at one layer doesn't replace the others — they serve different audiences. The same underlying event fires the listener, accumulates into `q.meta()`'s arrays, and publishes on `diagnostics_channel`.
 
-### Throughput and back-pressure
+### When events arrive
 
-`info` / `print` / `envChange` events are low-volume relative to row events — typical workloads emit a handful per request, not thousands. Listeners are called synchronously inside the request's read loop; a slow listener does not block row delivery to the consumer's terminal (rows flow on a separate path; events fire as side-channel callouts).
+Messages and rows are one stream ([ADR-0010](0010-driver-port.md)). The kernel reads that stream only when the consumer reads, and it calls the listeners synchronously, inside the read loop. This has four consequences:
 
-There is no back-pressure on event delivery. If a listener is genuinely slow, it should accept the event into its own queue and process asynchronously — the same model as standard `EventEmitter` consumers.
+- **Events arrive only while the consumer reads.** A buffered terminal reads continuously. With `for await`, a message that follows a row is delivered when the consumer asks for the next row. A consumer that stops reading also stops the events.
+- **A slow listener delays the rows.** A listener that blocks for 100 ms delays the next row by 100 ms. A listener with slow work must put the event into its own queue and return. The returned promise of an `async` listener is not awaited.
+- **A listener that throws fails the query.** The query rejects with what the listener threw, the request is cancelled, and the connection is released once. No later listener is called.
+- **The server decides when it sends.** The server buffers `PRINT` output and `RAISERROR` without `NOWAIT`, and can send it only when the buffer is full or the batch ends. `RAISERROR ('...', 0, 1) WITH NOWAIT` sends the message at once. The user documentation must recommend it for progress.
 
 ## Consequences
 

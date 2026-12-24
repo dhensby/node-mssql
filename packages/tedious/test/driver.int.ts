@@ -1443,6 +1443,18 @@ describe('tediousDriver — errors and messages (integration)', { timeout: 30_00
 		assert.deepEqual(meta.envChanges, [{ type: 'database', newValue: 'tempdb' }]);
 	});
 
+	test('a Uint8Array round-trips, and a value without a SQL type rejects before it is sent', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		assert.deepEqual(
+			await client.sql`SELECT ${new Uint8Array([1, 2])} AS b, DATALENGTH(${new Uint8Array(0)}) AS n`,
+			[{ b: Buffer.from([1, 2]), n: 0 }],
+		);
+		for (const value of [Infinity, new Date(NaN), Symbol('x'), 2n ** 64n]) {
+			await assert.rejects(() => client.sql`SELECT ${value}`.run(), TypeError);
+		}
+		assert.deepEqual(await client.sql`SELECT 1 AS n`, [{ n: 1 }], 'the connection should still work');
+	});
+
 	test('.all() accepts statements without rows around one SELECT', async () => {
 		await using client = await makeClient(requireIntegrationConfig()).connect();
 		assert.deepEqual(

@@ -21,16 +21,16 @@ type TediousDataType = typeof TYPES[keyof typeof TYPES];
 export interface InferredParameter {
 	readonly type: TediousDataType
 	readonly value: unknown
+	readonly options?: { readonly length: number }
 }
 
 const INT32_MAX = 2_147_483_647;
 
 /**
- * Infer a tedious type from a JS value. Throws for unsupported types
- * with a pointer to ADR-0019 (the proper type system that's still
- * deferred).
+ * Infer a tedious type from a JS value. Throws a `TypeError` that names the
+ * parameter for a value that SQL Server has no type for.
  */
-export function inferParameterType(value: unknown): InferredParameter {
+export function inferParameterType(value: unknown, name: string): InferredParameter {
 	if (value === null || value === undefined) {
 		// tedious has no `Null` type; using NVarChar with `null` gives a
 		// typed-NULL on the wire. Round-out's typed-NULL story (per
@@ -44,6 +44,11 @@ export function inferParameterType(value: unknown): InferredParameter {
 		return { type: TYPES.BigInt, value };
 	}
 	if (typeof value === 'number') {
+		// tedious sends Infinity, and the server then rejects the whole
+		// request as a malformed protocol stream.
+		if (!Number.isFinite(value)) {
+			throw new TypeError(`Parameter "${name}" is ${value}. SQL Server has no value for NaN or Infinity.`);
+		}
 		// Safe-int range fits Int (32-bit signed); larger / fractional
 		// values become Float. ADR-0019 will pin precision-aware
 		// inference; this is a stop-gap.
@@ -59,11 +64,17 @@ export function inferParameterType(value: unknown): InferredParameter {
 		return { type: TYPES.DateTime2, value };
 	}
 	if (value instanceof Uint8Array) {
-		return { type: TYPES.VarBinary, value };
+		// tedious accepts only a Buffer. This is a view, not a copy.
+		return {
+			type: TYPES.VarBinary,
+			value: Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+			// tedious would declare an empty value as varbinary(0), which the
+			// server rejects.
+			...(value.byteLength === 0 ? { options: { length: 1 } } : {}),
+		};
 	}
 	throw new TypeError(
-		`cannot infer SQL type for parameter value of JS type '${typeof value}'. ` +
-			`The proper SqlType<T> system lands in a round-out commit; ` +
-			`for now, use one of: string, number, bigint, boolean, Date, Uint8Array, null/undefined.`,
+		`Cannot infer a SQL type for parameter "${name}" from a JS value of type '${typeof value}'. ` +
+			`Use one of: string, number, bigint, boolean, Date, Uint8Array, null/undefined.`,
 	);
 }

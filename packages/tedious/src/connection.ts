@@ -176,8 +176,8 @@ export class TediousConnectionWrapper
 		for (const [i, p] of params.entries()) {
 			const name = p.name ?? `p${i}`;
 			assertParameterName(name);
-			const inferred = inferParameterType(p.value);
-			request.addParameter(name, inferred.type, inferred.value);
+			const inferred = inferParameterType(p.value, name);
+			request.addParameter(name, inferred.type, inferred.value, inferred.options);
 		}
 
 		// `events.on` handles the queue, backpressure (via the bridge's

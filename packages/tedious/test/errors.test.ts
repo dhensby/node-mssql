@@ -129,6 +129,48 @@ describe('mapQueryError — server statement rejections', () => {
 	});
 });
 
+describe('mapQueryError — several errors in an AggregateError', () => {
+	const first = requestError("Violation of UNIQUE KEY constraint 'UQ_t_x'.", 'EREQUEST', { number: 2627, class: 14 });
+	const second = requestError('Second failure.', 'EREQUEST', { number: 50000, class: 16 });
+
+	test('the first server error decides the class; serverErrors has them all', () => {
+		const native = new AggregateError([first, second]);
+		const err = mapQueryError(native);
+		assert.ok(err instanceof ConstraintError);
+		assert.equal(err.message, first.message);
+		assert.equal(err.number, 2627);
+		assert.equal(err.cause, native);
+		assert.deepEqual(err.serverErrors.map((e) => [e.number, e.message]), [
+			[2627, first.message],
+			[50000, 'Second failure.'],
+		]);
+	});
+
+	test('a single server error is the only entry in serverErrors', () => {
+		const err = mapQueryError(second);
+		assert.ok(err instanceof QueryError);
+		assert.deepEqual(err.serverErrors.map((e) => e.number), [50000]);
+	});
+
+	test('a login failure keeps its message and class', () => {
+		const err = mapConnectError(new AggregateError([
+			new TediousConnectionError('Security token could not be authenticated or authorized.', 'EFEDAUTH'),
+			new Error('the reason'),
+		]));
+		assert.ok(err instanceof ConnectionError);
+		assert.equal(err.message, 'Security token could not be authenticated or authorized.');
+	});
+});
+
+describe('mapQueryError — invalid parameter value', () => {
+	test('EPARAM → TypeError with the native error as the cause', () => {
+		const native = new RequestError("Validation failed for parameter 'p0'.", 'EPARAM');
+		const err = mapQueryError(native);
+		assert.ok(err instanceof TypeError);
+		assert.equal(err.cause, native);
+	});
+});
+
 describe('mapConnectError — connect/reset failures', () => {
 	test('login failure (ELOGIN) → CredentialError', () => {
 		const native = new TediousConnectionError("Login failed for user 'sa'.", 'ELOGIN');

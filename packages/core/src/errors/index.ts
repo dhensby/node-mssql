@@ -5,6 +5,7 @@ export {
 	type QueryErrorOptions,
 	ConstraintError,
 	type ConstraintErrorOptions,
+	type ServerErrorDetails,
 	type ConstraintKind,
 	constraintKindFromNumber,
 	MultipleRowsetsError,

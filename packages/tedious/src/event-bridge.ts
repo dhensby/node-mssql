@@ -26,7 +26,7 @@
  * `@tediousjs/mssql-tedious`.
  */
 
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter } from 'node:events';
 import type { ColumnMetadata, ResultEvent } from '@tediousjs/mssql-core';
 import type { Request } from 'tedious';
 
@@ -38,6 +38,7 @@ export interface BridgeEvents {
 
 export class EventBridge extends EventEmitter<BridgeEvents> {
 	readonly #request: Request;
+	readonly #settled = Promise.withResolvers<void>();
 	#completed = false;
 	#destroyPromise: Promise<void> | null = null;
 
@@ -103,6 +104,7 @@ export class EventBridge extends EventEmitter<BridgeEvents> {
 		// was called.
 		request.on('requestCompleted', () => {
 			this.#completed = true;
+			this.#settled.resolve();
 			this.emit('end');
 		});
 	}
@@ -116,6 +118,11 @@ export class EventBridge extends EventEmitter<BridgeEvents> {
 	// fires right after, but the recorded error takes priority.
 	fail(err: Error): void {
 		this.emit('error', err);
+	}
+
+	// Add an event that tedious reports somewhere other than on the Request.
+	push(event: ResultEvent): void {
+		this.emit('data', event);
 	}
 
 	// `events.on()` calls these on the emitter when its internal buffer
@@ -145,12 +152,10 @@ export class EventBridge extends EventEmitter<BridgeEvents> {
 		this.#destroyPromise = (async () => {
 			if (!this.#completed) {
 				this.#request.cancel();
-				// Wait for tedious to emit `requestCompleted` (which fires
-				// `'end'` via the constructor's listener). Synchronous
-				// registration of `once()` after the `#completed` check
-				// closes the race window where the event could fire between
-				// the check and the listener attaching.
-				await once(this, 'end');
+				// A promise of our own, not `once(this, 'end')`: tedious first
+				// completes a cancelled request with an ECANCEL error, and
+				// `once()` rejects on the first `'error'`.
+				await this.#settled.promise;
 			}
 			this.#request.removeAllListeners();
 			// Noop `error` listener — covers the (rare) case where tedious

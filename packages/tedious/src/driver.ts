@@ -1,12 +1,11 @@
 /**
  * `tediousDriver()` — `Driver` factory for the tedious adapter (ADR-0010).
  *
- * Vertical-slice cut (V-3): supports the password credential and just
- * enough Transport fields to land a connection against the docker
- * `azure-sql-edge` container — host, port, database,
- * trustServerCertificate. The full credential + transport surface
- * (integrated, accessToken, tokenProvider, encrypt, instance, appName,
- * etc.) lands in round-out commits.
+ * Supports the password credential and every portable Transport field except
+ * `serverCertificate`. The other credential kinds, `serverCertificate` and
+ * the `native` escape hatch land in later commits; until then they are
+ * rejected, never ignored, because ignoring one could connect with weaker
+ * security than the caller asked for.
  *
  * Native tedious errors are translated to the core `MssqlError` taxonomy
  * at this port boundary (ADR-0010 / ADR-0017): connect failures map to
@@ -44,7 +43,8 @@ export function tediousDriver(): Driver {
 	};
 }
 
-function translateOptions(opts: DriverOptions): ConnectionConfiguration {
+// Exported for unit tests; not part of the package's public surface.
+export function translateOptions(opts: DriverOptions): ConnectionConfiguration {
 	return {
 		server: opts.transport.host,
 		authentication: translateCredential(opts.credential),
@@ -67,22 +67,44 @@ function translateCredential(credential: Credential): NonNullable<ConnectionConf
 		case 'tokenProvider':
 		case 'driverNative':
 			throw new CredentialError(
-				`@tediousjs/mssql-tedious V-3 only supports the 'password' credential kind; ` +
-					`'${credential.kind}' lands in a round-out commit.`,
+				`@tediousjs/mssql-tedious only supports the 'password' credential kind so far, not '${credential.kind}'.`,
 			);
 	}
 }
 
+const UNSUPPORTED_TRANSPORT_FIELDS = ['serverCertificate', 'native'] as const;
+
 function translateTransportOptions(transport: Transport): NonNullable<ConnectionConfiguration['options']> {
-	const options: NonNullable<ConnectionConfiguration['options']> = {};
+	for (const field of UNSUPPORTED_TRANSPORT_FIELDS) {
+		if (transport[field] !== undefined) {
+			throw new TypeError(`@tediousjs/mssql-tedious does not support the transport field "${field}" yet.`);
+		}
+	}
+	if (transport.port !== undefined && transport.instance !== undefined) {
+		throw new TypeError('Set either "port" or "instance" in the transport, not both: an instance name is resolved to its port.');
+	}
+	const { encrypt } = transport;
+	const options: NonNullable<ConnectionConfiguration['options']> = {
+		// tedious stops a request after 15 seconds by default. The kernel owns
+		// timeouts (ADR-0013), so a query has no limit unless the caller sets one.
+		requestTimeout: 0,
+	};
 	if (transport.port !== undefined) options.port = transport.port;
+	if (transport.instance !== undefined) options.instanceName = transport.instance;
 	if (transport.database !== undefined) options.database = transport.database;
+	if (encrypt !== undefined) {
+		options.encrypt = typeof encrypt === 'object' ? (encrypt.strict === true ? 'strict' : true) : encrypt;
+	}
 	if (transport.trustServerCertificate !== undefined) {
 		options.trustServerCertificate = transport.trustServerCertificate;
 	}
-	// Round-out commits wire encrypt / serverCertificate / instance / appName /
-	// workstationId / applicationIntent / multiSubnetFailover / packetSize +
-	// the `native` escape hatch.
+	if (transport.appName !== undefined) options.appName = transport.appName;
+	if (transport.workstationId !== undefined) options.workstationId = transport.workstationId;
+	if (transport.applicationIntent !== undefined) {
+		options.readOnlyIntent = transport.applicationIntent === 'readOnly';
+	}
+	if (transport.multiSubnetFailover !== undefined) options.multiSubnetFailover = transport.multiSubnetFailover;
+	if (transport.packetSize !== undefined) options.packetSize = transport.packetSize;
 	return options;
 }
 

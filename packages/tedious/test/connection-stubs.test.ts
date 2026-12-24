@@ -55,10 +55,10 @@ describe('TediousConnectionWrapper — savepoint name guard', () => {
 
 	for (const [why, name] of Object.entries(unsafe)) {
 		test(`savepoint() rejects ${why}`, async () => {
-			await assert.rejects(() => wrapper.savepoint(name), /Invalid savepoint name/);
+			await assert.rejects(() => wrapper.savepoint(name), /Invalid transaction or savepoint name/);
 		});
 		test(`rollbackToSavepoint() rejects ${why}`, async () => {
-			await assert.rejects(() => wrapper.rollbackToSavepoint(name), /Invalid savepoint name/);
+			await assert.rejects(() => wrapper.rollbackToSavepoint(name), /Invalid transaction or savepoint name/);
 		});
 	}
 
@@ -70,7 +70,7 @@ describe('TediousConnectionWrapper — savepoint name guard', () => {
 			() => wrapper.savepoint('sp_0123456789_42'),
 			(err: unknown) => {
 				assert.ok(err instanceof Error);
-				assert.doesNotMatch(err.message, /Invalid savepoint name/);
+				assert.doesNotMatch(err.message, /Invalid transaction or savepoint name/);
 				return true;
 			},
 		);

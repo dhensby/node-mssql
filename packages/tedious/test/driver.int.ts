@@ -16,10 +16,13 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+	AbortError,
+	ClientClosedError,
 	ConnectionError,
 	ConstraintError,
 	CredentialError,
 	createClient,
+	MssqlError,
 	QueryError,
 	StateError,
 } from '@tediousjs/mssql-core';
@@ -1300,5 +1303,86 @@ describe('tediousDriver — error taxonomy (integration)', () => {
 		} finally {
 			await client.close();
 		}
+	});
+});
+
+// ─── Cancel while the consumer is between reads ─────────────────────────────
+
+const MANY_ROWS = 'SELECT TOP (200000) a.object_id AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b';
+
+describe('tediousDriver — cancel between reads (integration)', { timeout: 30_000 }, () => {
+	test('cancel() and dispose() inside the row loop settle, and the connection is usable', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		for (const stop of ['cancel', 'dispose'] as const) {
+			const q = client.sql.unsafe(MANY_ROWS);
+			await assert.rejects(async () => {
+				for await (const _row of q) await q[stop]();
+			}, AbortError);
+			assert.deepEqual(await client.sql`SELECT 1 AS n`, [{ n: 1 }], `the connection should work after ${stop}()`);
+		}
+	});
+});
+
+// ─── Closed connections ─────────────────────────────────────────────────────
+
+describe('tediousDriver — lost connection (integration)', { timeout: 30_000 }, () => {
+	test('a killed session rejects with ConnectionError, and the pool then reconnects', async () => {
+		const config = requireIntegrationConfig();
+		await using client = await makeClient(config).connect();
+		await using admin = await makeClient(config).connect();
+		await using conn = await client.sql.acquire();
+		const [session] = await conn<{ id: number }>`SELECT @@SPID AS id`;
+		const running = conn`WAITFOR DELAY '00:00:20'`.run();
+		// The server may still send an error (596) before it drops the socket.
+		const failed = assert.rejects(running, MssqlError);
+		await delay(200);
+		await admin.sql.unsafe(`KILL ${session!.id}`).run();
+		await failed;
+		await assert.rejects(() => conn`SELECT 1`.run(), ConnectionError);
+		await conn.release();
+		assert.deepEqual(await client.sql`SELECT 1 AS n`, [{ n: 1 }], 'the pool should open a new connection');
+	});
+
+	test('close() during connect() leaves no session open', async () => {
+		const client = makeClient(requireIntegrationConfig());
+		const connected = assert.rejects(client.connect(), ClientClosedError);
+		await client.close();
+		await connected;
+		assert.equal(client.state, 'destroyed');
+	});
+});
+
+// ─── Errors, messages and timeouts ──────────────────────────────────────────
+
+describe('tediousDriver — errors and messages (integration)', { timeout: 30_000 }, () => {
+	test('several server errors → one QueryError that holds them all', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		await assert.rejects(
+			() => client.sql`RAISERROR('one', 16, 1); RAISERROR('two', 16, 2)`.run(),
+			(err) => {
+				assert.ok(err instanceof QueryError);
+				assert.equal(err.message, 'one');
+				assert.deepEqual(err.serverErrors.map((e) => [e.message, e.state]), [['one', 1], ['two', 2]]);
+				return true;
+			},
+		);
+	});
+
+	test('meta() reports PRINT output, messages and environment changes', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		const q = client.sql.unsafe(`PRINT 'printed'; RAISERROR('raised', 0, 1); RAISERROR('warned', 5, 1); USE tempdb; SELECT 1 AS n`);
+		assert.deepEqual(await q.all(), [{ n: 1 }]);
+		const meta = q.meta();
+		assert.deepEqual(meta.print, ['printed', 'raised']);
+		assert.deepEqual(meta.info.map((m) => m.number), [50000, 5701]);
+		assert.deepEqual(meta.envChanges, [{ type: 'database', newValue: 'tempdb' }]);
+	});
+
+	test('.all() accepts statements without rows around one SELECT', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		assert.deepEqual(
+			await client.sql`DECLARE @t TABLE (n int); INSERT @t VALUES (1), (2); PRINT 'x'; SELECT n FROM @t`,
+			[{ n: 1 }, { n: 2 }],
+		);
 	});
 });

@@ -2,33 +2,30 @@
  * `TediousConnectionWrapper` — implements core's `Connection` driver
  * port (ADR-0010) on top of a `tedious.Connection`.
  *
- * Vertical-slice cut (V-3): execute / close / reset / ping. Transaction
- * methods (`beginTransaction` / `commit` / `rollback` / `savepoint` /
- * `rollbackToSavepoint`) and `prepare` / `bulkLoad` throw
- * "not yet implemented" stubs and land in round-out commits.
- *
- * The `close` / `error` Connection-port events are also deferred —
- * tedious's `Connection.'end'` / `'error'` are connection-level signals
- * we'll translate to `Connection.close({reason})` in a round-out
- * commit. V-3 doesn't need them for the SELECT 1 path.
+ * `prepare` and `bulkLoad` are not implemented yet and reject.
  */
 
-import { EventEmitter, on, once } from 'node:events';
+import { EventEmitter, on } from 'node:events';
 import {
 	ISOLATION_LEVEL,
 	Request as TediousRequest,
 	type Connection as TediousConnection,
 } from 'tedious';
-import type {
-	Connection,
-	ConnectionEvents,
-	ExecuteRequest,
-	IsolationLevel,
-	ResultEvent,
-	TxOptions,
+import {
+	assertIsolationLevel,
+	assertParameterName,
+	type Connection,
+	ConnectionError,
+	type ConnectionEvents,
+	type EnvChangeType,
+	type ExecuteRequest,
+	type IsolationLevel,
+	type MssqlError,
+	type ResultEvent,
+	type TxOptions,
 } from '@tediousjs/mssql-core';
 import { EventBridge } from './event-bridge.js';
-import { mapConnectError, mapQueryError, mapTransactionError } from './errors.js';
+import { type ErrorContext, mapConnectError, mapQueryError, mapTransactionError } from './errors.js';
 import { inferParameterType } from './parameter-types.js';
 
 // Map core's lowercase ADR-0006 isolation level strings to tedious's
@@ -48,11 +45,7 @@ const ISOLATION_LEVEL_MAP: Readonly<Record<IsolationLevel, number>> = {
 };
 
 const NOT_IMPLEMENTED = (method: string): Error =>
-	new Error(
-		`@tediousjs/mssql-tedious: ${method}() is not yet implemented. ` +
-			`The vertical slice (V-3) lands execute / close / reset / ping; ` +
-			`transactions, prepared statements, and bulk-load arrive in round-out commits.`,
-	);
+	new Error(`@tediousjs/mssql-tedious: ${method}() is not yet implemented.`);
 
 // Internal buffer size for events.on() — events accumulate up to this
 // count before backpressure kicks in (bridge.pause() → request.pause()).
@@ -60,25 +53,60 @@ const NOT_IMPLEMENTED = (method: string): Error =>
 // when real-workload traces are available.
 const EXECUTE_HIGH_WATER_MARK = 25;
 
-// SQL Server savepoint identifiers: 1–32 characters from the identifier
+// SQL Server transaction and savepoint names: 1–32 characters from the identifier
 // charset (start with a letter, `_`, `@`, or `#`; then letters / digits /
-// `_` / `@` / `#` / `$`). Savepoint names reach the server inside the
+// `_` / `@` / `#` / `$`). The names reach the server inside the
 // binary TDS Transaction Manager request, so they cannot inject SQL — but
 // an out-of-spec name is rejected by the server, and a name longer than
 // 127 chars overflows the protocol's one-byte length prefix. The kernel
 // already generates safe names (`savepointName()`, ADR-0016); this is a
 // defensive backstop at the wire boundary, independent of the caller or a
 // future custom id generator.
-const SAVEPOINT_NAME = /^[A-Za-z_@#][A-Za-z0-9_@#$]*$/;
+const TRANSACTION_NAME = /^[A-Za-z_@#][A-Za-z0-9_@#$]*$/;
 
-const assertSafeSavepointName = (name: string): void => {
-	if (name.length < 1 || name.length > 32 || !SAVEPOINT_NAME.test(name)) {
+const assertTransactionName = (name: string): void => {
+	if (name.length < 1 || name.length > 32 || !TRANSACTION_NAME.test(name)) {
 		throw new TypeError(
-			`Invalid savepoint name ${JSON.stringify(name)}: a SQL Server savepoint identifier must be ` +
+			`Invalid transaction or savepoint name ${JSON.stringify(name)}: it must be ` +
 				'1–32 characters from [A-Za-z0-9_@#$], starting with a letter, "_", "@", or "#".',
 		);
 	}
 };
+
+// The parts of tedious's `infoMessage` token that the port reports.
+interface InfoToken {
+	readonly number: number
+	readonly state: number
+	readonly class: number
+	readonly message: string
+	readonly serverName: string
+	readonly procName: string
+	readonly lineNumber: number
+}
+
+// PRINT arrives as message 0, and RAISERROR with a text (not a message
+// number) as message 50000. The server reports severity 10 as class 0, so the
+// class alone does not tell PRINT output from a message such as 5701
+// ("Changed database context").
+const RAISERROR_TEXT = 50000;
+
+const toMessageEvent = (token: InfoToken): ResultEvent => {
+	if (token.class === 0 && (token.number === 0 || token.number === RAISERROR_TEXT)) {
+		return { kind: 'print', message: token.message };
+	}
+	return {
+		kind: 'info',
+		number: token.number,
+		state: token.state,
+		class: token.class,
+		message: token.message,
+		...(token.serverName ? { serverName: token.serverName } : {}),
+		...(token.procName ? { procName: token.procName } : {}),
+		lineNumber: token.lineNumber,
+	};
+};
+
+type Settle = (err?: Error | null) => void;
 
 export class TediousConnectionWrapper
 	extends EventEmitter<ConnectionEvents>
@@ -86,25 +114,55 @@ export class TediousConnectionWrapper
 {
 	readonly id: string;
 	readonly #conn: TediousConnection;
-	#closed = false;
+	readonly #ended: Promise<void>;
+	#closedByUser = false;
+	#failure: MssqlError | undefined;
 
 	constructor(conn: TediousConnection, id: string) {
 		super();
 		this.#conn = conn;
 		this.id = id;
+
+		// tedious reports a lost connection as `error` and then `end`. With no
+		// `error` listener Node would throw it as an uncaught exception.
+		conn.on('error', (err: Error) => {
+			this.#failure ??= mapConnectError(err, { connectionId: id });
+		});
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#ended = promise;
+		conn.once('end', () => {
+			resolve();
+			if (this.#closedByUser) this.emit('close', { reason: 'user' });
+			else if (this.#failure !== undefined) this.emit('close', { reason: 'error', error: this.#failure });
+			else this.emit('close', { reason: 'remote' });
+		});
 	}
 
-	execute(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
+	// tedious keeps this from the server's own transaction notices, so it also
+	// follows a rollback that no call here asked for.
+	get inTransaction(): boolean {
+		return this.#conn.inTransaction;
+	}
+
+	// tedious answers a request on a closed connection with a message about its
+	// internal state machine. Say what happened instead.
+	#assertUsable(): void {
+		if (!this.#conn.closed && !this.#closedByUser) return;
+		throw new ConnectionError('The connection is closed.', {
+			connectionId: this.id,
+			...(this.#failure !== undefined ? { cause: this.#failure } : {}),
+		});
+	}
+
+	async *execute(req: ExecuteRequest, signal?: AbortSignal): AsyncGenerator<ResultEvent, void, undefined> {
+		this.#assertUsable();
 		const conn = this.#conn;
-		const connectionId = this.id;
 
 		// tedious delivers request / SQL errors for execSql / execSqlBatch
 		// through this completion callback — NOT an `'error'` event (that
 		// fires only for `prepare`). Forward it to the bridge so the
 		// iterator throws; `requestCompleted` (emitted right after) still
-		// drives the natural `'end'`. The `bridge` const is initialised on
-		// the next line and is always defined by the time this async
-		// callback fires.
+		// drives the natural `'end'`.
 		const request = new TediousRequest(req.sql, (err) => {
 			if (err !== undefined && err !== null) bridge.fail(err);
 		});
@@ -112,179 +170,160 @@ export class TediousConnectionWrapper
 
 		// Bind parameters — vertical-slice inference (parameter-types.ts).
 		// Round-out replaces this with the SqlType<T> system from ADR-0019.
+		// tedious writes the names into the `sp_executesql` declaration, so
+		// they are checked here whatever the kernel did.
 		const params = req.params ?? [];
-		for (let i = 0; i < params.length; i++) {
-			const p = params[i];
-			if (p === undefined) continue;
+		for (const [i, p] of params.entries()) {
 			const name = p.name ?? `p${i}`;
+			assertParameterName(name);
 			const inferred = inferParameterType(p.value);
 			request.addParameter(name, inferred.type, inferred.value);
 		}
 
-		// Dispatch on whether the request has parameters:
-		// - No params: send as a plain TDS batch via `execSqlBatch`.
-		//   This preserves session-scoped state (temp tables, `SET`
-		//   options) for callers that pin a connection via `sql.acquire`
-		//   or a transaction. `execSql` (the parameterised path) wraps
-		//   the statement in `sp_executesql`, which gives the inner
-		//   statements their own batch scope — temp tables created
-		//   inside don't survive the call (ADR-0006's pinned-scope
-		//   contract relies on this distinction).
-		// - With params: `execSql` uses `sp_executesql` for the
-		//   parameter binding + plan-cache benefits. Parameter-less
-		//   DDL inside `sp_executesql` would still be scope-trapped,
-		//   but a parameter-bound statement inherently doesn't carry
-		//   session-scoped artefacts past its boundary anyway, so the
-		//   sp_executesql wrapper is the right call.
-		if (params.length === 0) {
-			conn.execSqlBatch(request);
-		} else {
-			conn.execSql(request);
-		}
-
 		// `events.on` handles the queue, backpressure (via the bridge's
 		// `pause` / `resume`), the AbortSignal, and natural termination
-		// on `'end'` (via `close: ['end']`). All we add is a wrapper
-		// generator that calls `bridge.destroy()` in `finally` to cancel
-		// the in-flight tedious request on abnormal exit (consumer break,
-		// signal abort, downstream throw). On natural drain `destroy()`
-		// is a no-op — tedious's `cancel()` after completion does
-		// nothing.
+		// on `'end'` (via `close: ['end']`).
 		//
-		// `events.on()` itself is constructed inside the generator so
-		// that a sync throw from an already-aborted signal becomes a
-		// rejection of the iterator's first `next()` rather than a sync
-		// throw from `execute()` — keeping this method's contract as
-		// "always returns an `AsyncIterable<ResultEvent>`".
+		// It must be listening BEFORE the request is dispatched: tedious can
+		// complete a request synchronously, and an error or `end` that nobody
+		// hears would leave the consumer waiting for ever. It also throws for
+		// a signal that has already aborted, so such a request is never sent.
 		const onOptions: Parameters<typeof on>[2] = {
 			highWaterMark: EXECUTE_HIGH_WATER_MARK,
 			close: ['end'],
 		};
 		if (signal !== undefined) onOptions.signal = signal;
-		return (async function* (): AsyncIterable<ResultEvent> {
-			try {
-				for await (
-					const [event] of on(bridge, 'data', onOptions) as AsyncIterableIterator<[ResultEvent]>
-				) {
-					yield event;
-				}
-			} catch (err) {
-				// A signal-abort propagates unmapped: the kernel owns
-				// `AbortError` / `TimeoutError` and the `phase` stamp
-				// (ADR-0013 / ADR-0017). Everything else is a tedious
-				// native error to translate into the core taxonomy.
-				if (signal?.aborted) throw err;
-				throw mapQueryError(err, { connectionId });
-			} finally {
-				// `await` is load-bearing: `bridge.destroy()` waits for tedious's
-				// cancel-ack (`requestCompleted`) before resolving. Without
-				// this await the surrounding poolRunner's `await using pooled`
-				// would fire its disposal — and `Connection.reset()` — while
-				// tedious is still mid-cancel-response, corrupting the
-				// connection state for the next acquire.
-				await bridge.destroy();
-			}
-		})();
+		const events = on(bridge, 'data', onOptions) as AsyncIterableIterator<[ResultEvent]>;
+		const stopMessages = this.#forwardMessages(bridge);
+
+		let dispatched = false;
+		try {
+			// Dispatch on whether the request has parameters:
+			// - No params: send as a plain TDS batch via `execSqlBatch`.
+			//   This preserves session-scoped state (temp tables, `SET`
+			//   options) for callers that pin a connection via `sql.acquire`
+			//   or a transaction. `execSql` (the parameterised path) wraps
+			//   the statement in `sp_executesql`, which gives the inner
+			//   statements their own batch scope — temp tables created
+			//   inside don't survive the call (ADR-0006's pinned-scope
+			//   contract relies on this distinction).
+			// - With params: `execSql` uses `sp_executesql` for the
+			//   parameter binding + plan-cache benefits.
+			if (params.length === 0) conn.execSqlBatch(request);
+			else conn.execSql(request);
+			dispatched = true;
+
+			for await (const [event] of events) yield event;
+		} catch (err) {
+			// A signal-abort propagates unmapped: the kernel owns
+			// `AbortError` / `TimeoutError` and the `phase` stamp
+			// (ADR-0013 / ADR-0017). Everything else is a tedious
+			// native error to translate into the core taxonomy.
+			if (signal?.aborted) throw err;
+			throw mapQueryError(err, { connectionId: this.id });
+		} finally {
+			// `await` is load-bearing: `bridge.destroy()` waits for tedious's
+			// cancel-ack (`requestCompleted`) before resolving. Without
+			// this await the surrounding poolRunner's `await using pooled`
+			// would fire its disposal — and `Connection.reset()` — while
+			// tedious is still mid-cancel-response, corrupting the
+			// connection state for the next acquire.
+			// If the dispatch itself threw, there is nothing to wait for.
+			if (dispatched) await bridge.destroy();
+			stopMessages();
+		}
 	}
 
-	async close(): Promise<void> {
-		if (this.#closed) return;
-		this.#closed = true;
-		// `once(emitter, 'end')` resolves when tedious's connection-level
-		// 'end' event fires. We register the listener BEFORE calling
-		// `close()` so we don't miss a synchronous emit.
-		const ended = once(this.#conn, 'end').then(() => undefined);
-		this.#conn.close();
-		return ended;
+	// tedious emits messages and environment changes on the connection, not on
+	// the request. One request runs at a time, so while it runs they are its own.
+	#forwardMessages(bridge: EventBridge): () => void {
+		const conn = this.#conn;
+		const change = (type: EnvChangeType) => (newValue: string): void => {
+			bridge.push({ kind: 'envChange', type, newValue });
+		};
+		const onInfo = (token: InfoToken): void => { bridge.push(toMessageEvent(token)); };
+		const onDatabase = change('database');
+		const onLanguage = change('language');
+		const onCharset = change('charset');
+		const onRollback = (): void => { change('rollbackTransaction')(''); };
+		conn.on('infoMessage', onInfo);
+		conn.on('databaseChange', onDatabase);
+		conn.on('languageChange', onLanguage);
+		conn.on('charsetChange', onCharset);
+		// tedious's types have this event for `emit()` but not for `on()`.
+		const emitter: EventEmitter = conn;
+		emitter.on('rollbackTransaction', onRollback);
+		return () => {
+			conn.off('infoMessage', onInfo);
+			conn.off('databaseChange', onDatabase);
+			conn.off('languageChange', onLanguage);
+			conn.off('charsetChange', onCharset);
+			emitter.off('rollbackTransaction', onRollback);
+		};
 	}
 
-	async reset(): Promise<void> {
-		return new Promise<void>((resolve, reject) => {
-			this.#conn.reset((err) => {
-				if (err !== undefined && err !== null) reject(mapConnectError(err, { connectionId: this.id }));
-				else resolve();
-			});
-		});
+	close(): Promise<void> {
+		if (!this.#conn.closed) {
+			this.#closedByUser = true;
+			this.#conn.close();
+		}
+		return this.#ended;
 	}
 
-	async ping(): Promise<void> {
+	reset(): Promise<void> {
+		return this.#control(mapConnectError, (settle) => { this.#conn.reset(settle); });
+	}
+
+	ping(): Promise<void> {
 		// Smallest valid round-trip. Round-out can switch to a TDS-level
 		// keepalive when one is available cheaply; for now `SELECT 1`
 		// is the portable answer.
-		await new Promise<void>((resolve, reject) => {
-			const request = new TediousRequest('SELECT 1', (err) => {
-				if (err !== undefined && err !== null) reject(mapQueryError(err, { connectionId: this.id }));
-				else resolve();
-			});
-			this.#conn.execSql(request);
+		return this.#control(mapQueryError, (settle) => {
+			this.#conn.execSql(new TediousRequest('SELECT 1', settle));
 		});
 	}
 
 	// ─── Transactions ───────────────────────────────────────────────────
 	//
-	// Tedious's transaction API is callback-based on top of the same
-	// `Connection.execSqlBatch`-class wire ops; we Promise-wrap each.
-	// Concurrency on a single connection is the kernel's responsibility
-	// (the pinned runner used by `Transaction` / `Savepoint` serialises
-	// FIFO) — `connection.beginTransaction` etc. are not safe to fire
-	// while a `Request` is in flight, but the kernel guarantees they
-	// only run between requests.
+	// Concurrency on a single connection is the kernel's responsibility (the
+	// pinned queue used by `Transaction` serialises FIFO) — these calls are
+	// not safe while a `Request` is in flight, but the kernel guarantees
+	// they only run between requests.
 
-	async beginTransaction(opts?: TxOptions): Promise<void> {
-		return new Promise<void>((resolve, reject) => {
-			const isolationLevel = opts?.isolationLevel !== undefined
-				? ISOLATION_LEVEL_MAP[opts.isolationLevel]
-				: undefined;
+	beginTransaction(opts?: TxOptions): Promise<void> {
+		return this.#control(mapTransactionError, (settle) => {
+			const level = opts?.isolationLevel;
+			if (level !== undefined) assertIsolationLevel(level);
+			if (opts?.name !== undefined) assertTransactionName(opts.name);
 			this.#conn.beginTransaction(
-				(err) => {
-					if (err !== undefined && err !== null) reject(mapTransactionError(err, { connectionId: this.id }));
-					else resolve();
-				},
+				settle,
 				opts?.name ?? '',
-				isolationLevel,
+				level !== undefined ? ISOLATION_LEVEL_MAP[level] : undefined,
 			);
 		});
 	}
 
-	async commit(): Promise<void> {
-		return new Promise<void>((resolve, reject) => {
-			this.#conn.commitTransaction((err) => {
-				if (err !== undefined && err !== null) reject(mapTransactionError(err, { connectionId: this.id }));
-				else resolve();
-			});
+	commit(): Promise<void> {
+		return this.#control(mapTransactionError, (settle) => { this.#conn.commitTransaction(settle); });
+	}
+
+	rollback(): Promise<void> {
+		return this.#control(mapTransactionError, (settle) => { this.#conn.rollbackTransaction(settle); });
+	}
+
+	savepoint(name: string): Promise<void> {
+		return this.#control(mapTransactionError, (settle) => {
+			assertTransactionName(name);
+			this.#conn.saveTransaction(settle, name);
 		});
 	}
 
-	async rollback(): Promise<void> {
-		return new Promise<void>((resolve, reject) => {
-			this.#conn.rollbackTransaction((err) => {
-				if (err !== undefined && err !== null) reject(mapTransactionError(err, { connectionId: this.id }));
-				else resolve();
-			});
-		});
-	}
-
-	async savepoint(name: string): Promise<void> {
-		assertSafeSavepointName(name);
-		return new Promise<void>((resolve, reject) => {
-			this.#conn.saveTransaction((err) => {
-				if (err !== undefined && err !== null) reject(mapTransactionError(err, { connectionId: this.id }));
-				else resolve();
-			}, name);
-		});
-	}
-
-	async rollbackToSavepoint(name: string): Promise<void> {
-		assertSafeSavepointName(name);
-		// Tedious's `rollbackTransaction(callback, name)` rolls back to a
-		// named savepoint or named transaction; the no-name variant
-		// rolls back the entire transaction. We use the named variant
-		// here to roll back to the savepoint.
-		return new Promise<void>((resolve, reject) => {
-			this.#conn.rollbackTransaction((err) => {
-				if (err !== undefined && err !== null) reject(mapTransactionError(err, { connectionId: this.id }));
-				else resolve();
-			}, name);
+	// Tedious's `rollbackTransaction(callback, name)` rolls back to a named
+	// savepoint; without the name it rolls back the entire transaction.
+	rollbackToSavepoint(name: string): Promise<void> {
+		return this.#control(mapTransactionError, (settle) => {
+			assertTransactionName(name);
+			this.#conn.rollbackTransaction(settle, name);
 		});
 	}
 
@@ -293,5 +332,21 @@ export class TediousConnectionWrapper
 	}
 	async bulkLoad(): Promise<{ rowsAffected: number }> {
 		throw NOT_IMPLEMENTED('bulkLoad');
+	}
+
+	// Run one callback-style tedious operation as a Promise, with its error
+	// translated by `map`. An exception from `op` itself — a rejected argument
+	// — passes through as it is.
+	async #control(
+		map: (err: unknown, ctx: ErrorContext) => Error,
+		op: (settle: Settle) => void,
+	): Promise<void> {
+		this.#assertUsable();
+		await new Promise<void>((resolve, reject) => {
+			op((err) => {
+				if (err !== undefined && err !== null) reject(map(err, { connectionId: this.id }));
+				else resolve();
+			});
+		});
 	}
 }

@@ -27,7 +27,9 @@ export interface InfoMessage {
 
 export interface EnvChange {
 	readonly type: EnvChangeType
-	readonly oldValue: string
+	/** Absent when the driver does not report it (tedious does not). */
+	readonly oldValue?: string
+	/** Empty for a change that has no value, such as `rollbackTransaction`. */
 	readonly newValue: string
 }
 

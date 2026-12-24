@@ -3,7 +3,8 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CredentialError, type DriverOptions } from '@tediousjs/mssql-core';
+import { CredentialError, type DriverOptions, type Transport } from '@tediousjs/mssql-core';
+import { translateOptions } from '../src/driver.js';
 import { tediousDriver } from '../src/index.js';
 
 describe('tediousDriver — unsupported credential kinds throw CredentialError', () => {
@@ -75,5 +76,39 @@ describe('tediousDriver — factory shape', () => {
 			transport: { host: 'localhost' },
 		}).catch(() => undefined);
 		assert.ok(result instanceof Promise);
+	});
+});
+
+describe('translateOptions — Transport', () => {
+	const translate = (transport: Partial<Transport>) => translateOptions({
+		credential: { kind: 'password', userName: 'u', password: 'p' },
+		transport: { host: 'db.local', ...transport },
+	}).options;
+
+	test('no request timeout, and nothing else, by default', () => {
+		assert.deepEqual(translate({}), { requestTimeout: 0 });
+	});
+
+	test('every supported field reaches tedious', () => {
+		assert.deepEqual(translate({
+			port: 1, database: 'd', trustServerCertificate: true, appName: 'a', workstationId: 'w',
+			applicationIntent: 'readOnly', multiSubnetFailover: true, packetSize: 8192, encrypt: false,
+		}), {
+			requestTimeout: 0, port: 1, database: 'd', trustServerCertificate: true, appName: 'a', workstationId: 'w',
+			readOnlyIntent: true, multiSubnetFailover: true, packetSize: 8192, encrypt: false,
+		});
+		assert.equal(translate({ instance: 'i' })?.instanceName, 'i');
+	});
+
+	test('encrypt takes a boolean or an object', () => {
+		assert.equal(translate({ encrypt: true })?.encrypt, true);
+		assert.equal(translate({ encrypt: {} })?.encrypt, true);
+		assert.equal(translate({ encrypt: { strict: true } })?.encrypt, 'strict');
+	});
+
+	test('a field that is not supported yet is rejected, not ignored', () => {
+		assert.throws(() => translate({ serverCertificate: 'pem' }), TypeError);
+		assert.throws(() => translate({ native: {} }), TypeError);
+		assert.throws(() => translate({ port: 1433, instance: 'i' }), TypeError);
 	});
 });

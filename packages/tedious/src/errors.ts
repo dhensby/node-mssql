@@ -17,6 +17,12 @@
  *   `rollback` / `savepoint` / `rollbackToSavepoint`: → `TransactionError`,
  *   unless the connection itself died (→ `ConnectionError`).
  *
+ * When the server sends several errors for one request, tedious wraps them in
+ * an `AggregateError`, which has no message, number or code of its own. The
+ * first error decides the class and the fields: it says what failed, and
+ * later ones often only say that something did ("Could not create constraint.
+ * See previous errors."). `QueryError.serverErrors` holds all of them.
+ *
  * Anything unrecognised falls back to `DriverError` — the wrapper of last
  * resort (ADR-0017); its rate is a driver-quality signal.
  *
@@ -38,6 +44,7 @@ import {
 	DriverError,
 	type MssqlError,
 	QueryError,
+	type ServerErrorDetails,
 	TransactionError,
 } from '@tediousjs/mssql-core';
 
@@ -63,6 +70,10 @@ const CONNECTION_CODES: ReadonlySet<string> = new Set([
 
 // T-SQL login-failure number; surfaces alongside tedious's `ELOGIN` code.
 const LOGIN_FAILED = 18456;
+
+// The errors in `err`: the members of an `AggregateError`, or `err` itself.
+const unwrap = (err: unknown): readonly unknown[] =>
+	err instanceof AggregateError && err.errors.length > 0 ? err.errors as unknown[] : [err];
 
 const messageOf = (err: unknown): string =>
 	err instanceof Error && err.message.length > 0 ? err.message : String(err);
@@ -95,30 +106,40 @@ const fromConnectionError = (err: unknown, ctx: ErrorContext): ConnectionError =
 		? new CredentialError(messageOf(err), { ...ctx, cause: err })
 		: new ConnectionError(messageOf(err), { ...ctx, cause: err });
 
-// A server `RequestError` (TDS error token) → `QueryError`, narrowing to
-// `ConstraintError` when the number maps to a constraint kind.
-const fromRequestError = (err: RequestError, ctx: ErrorContext): QueryError => {
-	const number = err.number ?? 0;
-	const base = {
-		...ctx,
-		cause: err,
-		number,
-		state: err.state ?? 0,
-		severity: err.class ?? 0,
-		...(err.serverName !== undefined ? { serverName: err.serverName } : {}),
-		...(err.procName !== undefined ? { procName: err.procName } : {}),
-		...(err.lineNumber !== undefined ? { lineNumber: err.lineNumber } : {}),
-	};
-	const kind = constraintKindFromNumber(number, err.message);
+type ServerError = RequestError & { number: number };
+
+const isServerError = (err: unknown): err is ServerError =>
+	err instanceof RequestError && typeof err.number === 'number';
+
+const detailsOf = (err: ServerError): ServerErrorDetails => ({
+	message: err.message,
+	number: err.number,
+	state: err.state ?? 0,
+	severity: err.class ?? 0,
+	...(err.serverName !== undefined ? { serverName: err.serverName } : {}),
+	...(err.procName !== undefined ? { procName: err.procName } : {}),
+	...(err.lineNumber !== undefined ? { lineNumber: err.lineNumber } : {}),
+});
+
+// Server errors (TDS error tokens) → `QueryError`, narrowing to
+// `ConstraintError` when the number of the first maps to a constraint kind.
+const fromServerErrors = (
+	errors: readonly [ServerError, ...ServerError[]],
+	cause: unknown,
+	ctx: ErrorContext,
+): QueryError => {
+	const { message, ...fields } = detailsOf(errors[0]);
+	const base = { ...ctx, ...fields, cause, serverErrors: errors.map(detailsOf) };
+	const kind = constraintKindFromNumber(fields.number, message);
 	if (kind !== undefined) {
-		const constraintName = parseConstraintName(err.message);
-		return new ConstraintError(err.message, {
+		const constraintName = parseConstraintName(message);
+		return new ConstraintError(message, {
 			...base,
 			kind,
 			...(constraintName !== undefined ? { constraintName } : {}),
 		});
 	}
-	return new QueryError(err.message, base);
+	return new QueryError(message, base);
 };
 
 // True for tedious errors that are connection-level rather than a
@@ -136,15 +157,18 @@ const isConnectionLevel = (err: unknown): boolean => {
 
 /**
  * `execute` / `ping`: a server statement rejection → `QueryError` /
- * `ConstraintError`; a connection-level failure → `ConnectionError`;
- * anything else → `DriverError`.
+ * `ConstraintError`; a connection-level failure → `ConnectionError`; a value
+ * that its parameter type does not accept → `TypeError` (an argument error,
+ * which ADR-0017 keeps outside the taxonomy); anything else → `DriverError`.
  */
-export function mapQueryError(err: unknown, ctx: ErrorContext = {}): MssqlError {
-	if (err instanceof RequestError && typeof err.number === 'number') {
-		return fromRequestError(err, ctx);
-	}
-	if (isConnectionLevel(err)) return fromConnectionError(err, ctx);
-	return new DriverError(messageOf(err), { ...ctx, cause: err });
+export function mapQueryError(err: unknown, ctx: ErrorContext = {}): Error {
+	const errors = unwrap(err);
+	const [first, ...rest] = errors.filter(isServerError);
+	if (first !== undefined) return fromServerErrors([first, ...rest], err, ctx);
+	const primary = errors[0];
+	if (isConnectionLevel(primary)) return fromConnectionError(primary, ctx);
+	if (codeOf(primary) === 'EPARAM') return new TypeError(messageOf(primary), { cause: err });
+	return new DriverError(messageOf(primary), { ...ctx, cause: err });
 }
 
 /**
@@ -152,10 +176,14 @@ export function mapQueryError(err: unknown, ctx: ErrorContext = {}): MssqlError 
  * `CredentialError`; anything else → `DriverError`.
  */
 export function mapConnectError(err: unknown, ctx: ErrorContext = {}): MssqlError {
-	if (err instanceof TediousConnectionError || err instanceof RequestError) {
-		return fromConnectionError(err, ctx);
-	}
-	return new DriverError(messageOf(err), { ...ctx, cause: err });
+	const errors = unwrap(err);
+	const primary = errors.find(isAuthFailure) ?? errors[0];
+	const Kind = isAuthFailure(primary)
+		? CredentialError
+		: primary instanceof TediousConnectionError || primary instanceof RequestError
+			? ConnectionError
+			: DriverError;
+	return new Kind(messageOf(primary), { ...ctx, cause: err });
 }
 
 /**
@@ -164,6 +192,7 @@ export function mapConnectError(err: unknown, ctx: ErrorContext = {}): MssqlErro
  * one, is preserved on `.cause`.
  */
 export function mapTransactionError(err: unknown, ctx: ErrorContext = {}): MssqlError {
-	if (isConnectionLevel(err)) return fromConnectionError(err, ctx);
-	return new TransactionError(messageOf(err), { ...ctx, cause: err });
+	const primary = unwrap(err)[0];
+	if (isConnectionLevel(primary)) return fromConnectionError(primary, ctx);
+	return new TransactionError(messageOf(primary), { ...ctx, cause: err });
 }

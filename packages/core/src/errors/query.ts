@@ -1,6 +1,19 @@
 import { MssqlError, type MssqlErrorOptions } from './base.js';
 
+/** One error message from the server, as the TDS error token carries it. */
+export interface ServerErrorDetails {
+	readonly message: string
+	readonly number: number
+	readonly state: number
+	readonly severity: number
+	readonly serverName?: string
+	readonly procName?: string
+	readonly lineNumber?: number
+}
+
 export interface QueryErrorOptions extends MssqlErrorOptions {
+	/** Every error the server sent, in order. Default: this error alone. */
+	serverErrors?: readonly ServerErrorDetails[]
 	number: number
 	state: number
 	severity: number
@@ -17,6 +30,12 @@ export class QueryError extends MssqlError {
 	readonly serverName?: string;
 	readonly procName?: string;
 	readonly lineNumber?: number;
+	/**
+	 * Every error the server sent for the request, in the order it sent them.
+	 * A batch can fail in several statements, and one failure can produce
+	 * several errors. The fields above are those of the first.
+	 */
+	readonly serverErrors: readonly ServerErrorDetails[];
 
 	constructor(message: string, options: QueryErrorOptions) {
 		super(message, options);
@@ -26,6 +45,15 @@ export class QueryError extends MssqlError {
 		if (options.serverName !== undefined) this.serverName = options.serverName;
 		if (options.procName !== undefined) this.procName = options.procName;
 		if (options.lineNumber !== undefined) this.lineNumber = options.lineNumber;
+		this.serverErrors = options.serverErrors ?? [{
+			message,
+			number: options.number,
+			state: options.state,
+			severity: options.severity,
+			...(options.serverName !== undefined ? { serverName: options.serverName } : {}),
+			...(options.procName !== undefined ? { procName: options.procName } : {}),
+			...(options.lineNumber !== undefined ? { lineNumber: options.lineNumber } : {}),
+		}];
 	}
 }
 

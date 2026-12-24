@@ -33,5 +33,5 @@ export type ResultEvent =
 		lineNumber?: number
 	}
 	| { kind: 'print'; message: string }
-	| { kind: 'envChange'; type: EnvChangeType; oldValue: string; newValue: string }
+	| { kind: 'envChange'; type: EnvChangeType; oldValue?: string; newValue: string }
 	| { kind: 'done' };

@@ -325,6 +325,20 @@ describe('EventBridge — cancel-then-settle ordering (regression)', () => {
 		await destroyPromise;
 	});
 
+	test('destroy() waits for requestCompleted when the cancel first reports an error', async () => {
+		const { bridge, request } = buildBridge();
+		// What tedious does: the completion callback gets ECANCEL, then
+		// `requestCompleted` fires.
+		request.cancel = function() {
+			this.cancelled++;
+			queueMicrotask(() => {
+				bridge.fail(new Error('Canceled.'));
+				this.emit('requestCompleted');
+			});
+		};
+		await assert.doesNotReject(bridge.destroy());
+	});
+
 	test('destroy() returns immediately when requestCompleted has already fired (no hang on the no-cancel-needed path)', async () => {
 		const { bridge, request } = buildBridge();
 		// Stream completed naturally before destroy is called.

@@ -507,7 +507,7 @@ export class ResultStream {
 			case 'envChange':
 				t.envChanges.push({
 					type: event.type,
-					oldValue: event.oldValue,
+					...(event.oldValue !== undefined ? { oldValue: event.oldValue } : {}),
 					newValue: event.newValue,
 				});
 				return;

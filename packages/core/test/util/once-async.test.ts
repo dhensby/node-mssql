@@ -1,6 +1,6 @@
 import { describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { onceAsync, withResolvers } from '../../src/util/index.js';
+import { onceAsync } from '../../src/util/index.js';
 
 describe('onceAsync()', () => {
 	test('runs the operation at most once across many calls', async () => {
@@ -22,7 +22,7 @@ describe('onceAsync()', () => {
 	});
 
 	test('concurrent callers share one settlement (no premature done)', async () => {
-		const { promise: gate, resolve: release } = withResolvers<void>();
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
 		const op = mock.fn(async () => {
 			await gate;
 			return 'done';

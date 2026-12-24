@@ -33,7 +33,6 @@ import type {
 	ResultEvent,
 	TxOptions,
 } from '../../src/index.js';
-import { withResolvers } from '../../src/util/index.js';
 
 // ─── fakeConnection ─────────────────────────────────────────────────────────
 
@@ -88,7 +87,7 @@ export class FakeConnection extends EventEmitter<ConnectionEvents> implements Co
 
 	/** Hold the next `execute()` in flight until the returned fn is called. */
 	holdNextExecute(): () => void {
-		const { promise, resolve } = withResolvers<void>();
+		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#executeGate = promise;
 		return resolve;
 	}

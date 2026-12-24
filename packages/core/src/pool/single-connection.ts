@@ -20,7 +20,7 @@
 
 import type { Connection } from '../driver/index.js';
 import { abortErrorFromSignal, PoolClosedError, type PoolClosedState } from '../errors/index.js';
-import { createStateMachine, onceAsync, withResolvers } from '../util/index.js';
+import { createStateMachine, onceAsync } from '../util/index.js';
 import type { PoolContext, PoolFactory, PoolOptions } from './factory.js';
 import type { Pool, PooledConnection, PoolState, PoolStats } from './pool.js';
 
@@ -132,7 +132,7 @@ export class SingleConnectionPool implements Pool {
 	// resolver). If nothing is in flight, complete inline.
 	#beginDrain(): Promise<void> {
 		this.#sm.to('draining');
-		const { promise, resolve } = withResolvers<void>();
+		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#drainResolve = resolve;
 		// If the slot is already idle and no waiters are queued, finish drain
 		// inline; otherwise the last `#releaseSlot()` will trigger it.
@@ -192,7 +192,7 @@ export class SingleConnectionPool implements Pool {
 		}
 
 		// Slow path: the slot is in use — queue and wait for handoff.
-		const { promise, resolve, reject } = withResolvers<Connection>();
+		const { promise, resolve, reject } = Promise.withResolvers<Connection>();
 		let onAbort: (() => void) | undefined;
 		const waiter: Waiter = {
 			resolve,

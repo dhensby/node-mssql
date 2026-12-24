@@ -36,7 +36,6 @@
  */
 
 import type { ColumnMetadata, ExecuteRequest, ResultEvent } from '../driver/index.js';
-import { withResolvers } from '../util/index.js';
 import type { EnvChange, InfoMessage, QueryMeta } from './meta.js';
 import type { RequestRunner } from './runner.js';
 
@@ -195,7 +194,7 @@ export class ResultStream {
 		}
 		// Set up the pending Promise and (if no terminal is driving) kick off
 		// the shape-only pump.
-		const { promise, resolve, reject } = withResolvers<readonly ColumnMetadata[]>();
+		const { promise, resolve, reject } = Promise.withResolvers<readonly ColumnMetadata[]>();
 		this.#columnsPromise = promise;
 		this.#columnsResolve = resolve;
 		this.#columnsReject = reject;
@@ -283,7 +282,7 @@ export class ResultStream {
 	// lifetime.
 	#ensureRunnerIter(): AsyncIterator<ResultEvent> {
 		if (this.#runnerIter !== null) return this.#runnerIter;
-		const { promise, resolve } = withResolvers<void>();
+		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#terminationPromise = promise;
 		this.#terminationResolve = resolve;
 		this.#runnerIter = this.#runner.run(

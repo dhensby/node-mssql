@@ -29,7 +29,6 @@ import type { Connection, ExecuteRequest, IsolationLevel, ResultEvent } from '..
 import { StateError } from '../errors/index.js';
 import type { PooledConnection } from '../pool/index.js';
 import type { RequestRunner } from '../query/index.js';
-import { withResolvers } from '../util/index.js';
 import { makeSqlTag, type SqlTag } from './tag.js';
 import {
 	DEFAULT_ISOLATION_LEVEL,
@@ -203,7 +202,7 @@ export function pinnedConnection(connection: Connection): PinnedConnection {
 	// (control ops) so both interleave on the one queue.
 	const reserve = (): { prev: Promise<void>; done: () => void } => {
 		const prev = lastSettled;
-		const { promise, resolve } = withResolvers<void>();
+		const { promise, resolve } = Promise.withResolvers<void>();
 		lastSettled = promise;
 		return { prev, done: resolve };
 	};

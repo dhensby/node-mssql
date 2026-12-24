@@ -16,7 +16,7 @@ import type { Pool } from '../pool/index.js';
 import type { ExecuteRequest, ResultEvent } from '../driver/index.js';
 import type { RequestRunner } from './runner.js';
 
-export function poolRunner(pool: Pool): RequestRunner {
+export function poolRunner(pool: Pick<Pool, 'acquire'>): RequestRunner {
 	return {
 		run(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
 			return (async function* () {

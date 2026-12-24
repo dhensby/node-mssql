@@ -459,3 +459,78 @@ describe('Client — ergonomics', () => {
 		assert.equal(conn.close.mock.callCount(), 1, 'the held connection should be force-closed on dispose');
 	});
 });
+
+// ─── close() / destroy() while connect() is in progress ─────────────────────
+
+describe('Client — teardown during connect()', { timeout: 5_000 }, () => {
+	for (const verb of ['close', 'destroy'] as const) {
+		test(`${verb}() leaves no open connection, and connect() rejects`, async () => {
+			const opening = Promise.withResolvers<void>();
+			const connection = fakeConnection();
+			const client = createClient({
+				driver: fakeDriver({ connectionFactory: async () => { await opening.promise; return connection; } }),
+				...baseConfig,
+			});
+			const closeEvents: unknown[] = [];
+			client.on('close', (payload) => { closeEvents.push(payload); });
+
+			const connected = assert.rejects(
+				client.connect(),
+				(err) => err instanceof ClientClosedError && err.state === 'destroyed',
+			);
+			await Promise.resolve();
+			const closed = client[verb]();
+			const again = client[verb]();
+			assert.equal(client.state, 'destroyed');
+			assert.ok(await stillPending(closed), `${verb}() should wait for the connection attempt`);
+			assert.ok(await stillPending(again), `a second ${verb}() should wait too`);
+
+			opening.resolve();
+			await Promise.all([connected, closed, again]);
+			assert.equal(connection.close.mock.callCount(), 1, 'the late connection should be closed');
+			assert.deepEqual(closeEvents, [{ reason: verb === 'close' ? 'drain' : 'destroy' }]);
+		});
+	}
+
+	test('close() resolves when the connect in progress fails', async () => {
+		const opening = Promise.withResolvers<void>();
+		const client = createClient({
+			driver: fakeDriver({ connectionFactory: async () => { await opening.promise; throw new ConnectionError('refused'); } }),
+			...baseConfig,
+		});
+		const connected = assert.rejects(client.connect(), ClientClosedError);
+		await Promise.resolve();
+		const closed = client.close();
+		opening.resolve();
+		await Promise.all([connected, closed]);
+	});
+});
+
+// ─── The pool closes while an acquire waits ─────────────────────────────────
+
+describe('Client — queued work at destroy()', () => {
+	test('a queued query and a queued acquire reject with ClientClosedError', async () => {
+		const client = createClient({ driver: fakeDriver(), ...baseConfig });
+		await client.connect();
+		await client.sql.acquire();
+		const isClosed = (err: unknown): boolean => err instanceof ClientClosedError && err.state === 'destroyed';
+		const query = assert.rejects(() => client.sql`SELECT 1`.run(), isClosed);
+		const acquire = assert.rejects(async () => { await client.sql.acquire(); }, isClosed);
+		await new Promise((resolve) => { setImmediate(resolve); });
+		await client.destroy();
+		await Promise.all([query, acquire]);
+	});
+});
+
+describe('Client — a connection that closes while idle', () => {
+	test('the next query opens a new connection', async () => {
+		const first = fakeConnection();
+		const driver = fakeDriver({ connectionFactory: (n) => (n === 1 ? first : fakeConnection()) });
+		const client = createClient({ driver, ...baseConfig });
+		await client.connect();
+		first.emit('close', { reason: 'remote' });
+		await client.sql`SELECT 1`.run();
+		assert.equal(driver.open.mock.callCount(), 2, 'a second connection should be opened');
+		assert.equal(first.execute.mock.callCount(), 0, 'the closed connection should not be used');
+	});
+});

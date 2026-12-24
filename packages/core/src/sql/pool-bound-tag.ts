@@ -74,12 +74,8 @@ export interface PoolBoundSqlTag extends SqlTag {
  * function (for `.acquire()` / `.transaction()`), and a default
  * isolation level (for `.transaction()` when no per-call override).
  *
- * The runner / acquire split is intentional. The runner already
- * handles the Client's state gate (rejecting on `pending` /
- * `draining` / `destroyed`); the acquire function is the bare pool
- * call so `sql.acquire()` rejects with the pool's own
- * `PoolClosedError` rather than the Client's `ClientNotConnected` —
- * acquire failure messaging matches what the user is reaching for.
+ * The Client passes one state-gated acquire function to both, so every
+ * entry point rejects with the same lifecycle errors.
  */
 export function makePoolBoundSqlTag(
 	runner: RequestRunner,

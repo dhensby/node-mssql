@@ -238,6 +238,10 @@ export class SingleConnectionPool implements Pool {
 		// Attempt 2 (or 1, if there was no cached): create fresh.
 		const fresh = await this.#ctx.driver.open(this.#ctx.driverOptions);
 		this.#connection = fresh;
+		// A connection that closes while idle must not serve the next acquire.
+		fresh.once('close', () => {
+			if (this.#connection === fresh) this.#connection = null;
+		});
 		try {
 			await this.#runOnAcquire(fresh);
 		} catch (hookErr) {

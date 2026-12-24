@@ -34,11 +34,12 @@
 
 import { EventEmitter } from 'node:events';
 import { clientStateChangeChannel } from '../diagnostics/index.js';
-import { assertIsolationLevel, type ExecuteRequest, type ResultEvent } from '../driver/index.js';
+import { assertIsolationLevel } from '../driver/index.js';
 import {
 	ClientClosedError,
 	ClientNotConnectedError,
 	type MssqlError,
+	PoolClosedError,
 	type PoolClosedState,
 } from '../errors/index.js';
 import type {
@@ -49,7 +50,6 @@ import type {
 	Queryable,
 } from '../pool/index.js';
 import { singleConnection } from '../pool/index.js';
-import type { RequestRunner } from '../query/index.js';
 import { poolRunner } from '../query/pool-runner.js';
 import { makePoolBoundSqlTag, type PoolBoundSqlTag } from '../sql/index.js';
 import { createStateMachine, onceAsync } from '../util/index.js';
@@ -131,7 +131,8 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 	// Settle-once memoisation (ADR-0024 §4) for each lifecycle verb: every
 	// caller of a verb shares the one in-flight promise.
 	readonly #connectOnce = onceAsync((): Promise<Client> => this.#performConnect().then(() => this));
-	readonly #closeOnce = onceAsync((): Promise<void> => this.#drain());
+	readonly #closeOnce = onceAsync((): Promise<void> =>
+		this.#sm.is('pending') ? this.#closePending() : this.#drain());
 	readonly #destroyOnce = onceAsync((): Promise<void> => this.#forceDestroy());
 
 	// `true` once `destroy()` has been requested — routes a concurrent or
@@ -139,6 +140,14 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 	// resolving early. A routing signal, not an idempotency flag: the
 	// settlement itself is `#destroyOnce`.
 	#destroying = false;
+	// The same for `close()`: a repeat call awaits the first one, even though
+	// the state may already read `destroyed`.
+	#closing = false;
+
+	// The connect attempt, once started. It never rejects; teardown awaits it
+	// so that no connection is still being opened when `close()` or
+	// `destroy()` resolves.
+	#connectSettled: Promise<void> = Promise.resolve();
 
 	// The `'close'` payload to emit on the NEXT `→ destroyed` transition.
 	// Set synchronously by `#transitionTo` right before the transition, so
@@ -158,9 +167,10 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 			...(config.hooks !== undefined ? { hooks: config.hooks } : {}),
 			bindQueryable: stubBindQueryable,
 		});
+		const acquire = this.#acquire();
 		this.sql = makePoolBoundSqlTag(
-			this.#runner(),
-			this.#acquire(),
+			poolRunner({ acquire }),
+			acquire,
 			config.defaultIsolationLevel,
 		);
 	}
@@ -172,11 +182,7 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 	connect(): Promise<Client> {
 		if (this.#sm.is('open')) return Promise.resolve(this);
 		if (this.#sm.is('pending')) return this.#connectOnce();
-		// Closed (draining | destroyed). The `is()` guards gate the conditions
-		// but don't narrow `#sm.state`, so assert the closed-state type for the
-		// error payload.
-		const state = this.#sm.state;
-		return Promise.reject(new ClientClosedError(`client is ${state}`, { state: state as PoolClosedState }));
+		return Promise.reject(this.#closedError());
 	}
 
 	close(): Promise<void> {
@@ -184,15 +190,8 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 		// force-teardown rather than resolve early (ADR-0024 §4: no caller
 		// observes "done" before the work has settled).
 		if (this.#destroying) return this.#destroyOnce();
-		if (this.#sm.is('destroyed')) return Promise.resolve();
-		if (this.#sm.is('pending')) {
-			// Never connected; nothing to drain. Transition straight to
-			// destroyed — fires `'close'` with `reason: 'drain'` (close()
-			// is the graceful-shutdown verb regardless of what was
-			// in-flight).
-			this.#transitionTo('destroyed', { reason: 'drain' });
-			return Promise.resolve();
-		}
+		if (!this.#closing && this.#sm.is('destroyed')) return Promise.resolve();
+		this.#closing = true;
 		return this.#closeOnce();
 	}
 
@@ -211,15 +210,26 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 		return this.destroy();
 	}
 
-	async #performConnect(): Promise<void> {
+	#performConnect(): Promise<void> {
+		const connecting = this.#openFirst();
+		this.#connectSettled = connecting.catch(() => { /* connect() reports it */ });
+		return connecting;
+	}
+
+	async #openFirst(): Promise<void> {
 		// Eager validate: acquire and immediately release via the
 		// `await using` disposal path. If the pool can't open (auth,
 		// network, misconfig), the rejection surfaces here at the
 		// bootstrap call site (ADR-0018).
 		try {
 			await using _pooled = await this.#pool.acquire();
-			this.#transitionTo('open');
+			// `close()` / `destroy()` may have run while the connection opened.
+			if (this.#sm.is('pending')) {
+				this.#transitionTo('open');
+				return;
+			}
 		} catch (err) {
+			if (!this.#sm.is('pending')) throw this.#closedError(err);
 			// Rejected connect transitions to `'destroyed'` — retry by
 			// constructing a new Client (ADR-0018, "Retrying after a
 			// failed connect"). Fires `'close'` with
@@ -232,6 +242,22 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 			});
 			throw err;
 		}
+		throw this.#closedError();
+	}
+
+	#closedError(cause?: unknown): ClientClosedError {
+		const state = this.#sm.state as PoolClosedState;
+		return new ClientClosedError(`client is ${state}`, { state, ...(cause !== undefined ? { cause } : {}) });
+	}
+
+	// `close()`'s settle op before `connect()` has succeeded: nothing to
+	// drain, so go straight to destroyed. The `'close'` reason is `'drain'`
+	// because close() is the graceful verb, whatever was in flight. If a
+	// connect is under way the pool discards its connection when it lands.
+	async #closePending(): Promise<void> {
+		this.#transitionTo('destroyed', { reason: 'drain' });
+		await this.#pool.destroy();
+		await this.#connectSettled;
 	}
 
 	// `close()`'s settle op: graceful drain. `open → draining`, wait for
@@ -255,6 +281,7 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 			this.#transitionTo('destroyed', { reason: 'destroy' });
 		}
 		await this.#pool.destroy();
+		await this.#connectSettled;
 	}
 
 	// Thread the `'close'` reason onto the edge (ADR-0024 §1), then perform
@@ -300,52 +327,22 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 		clientStateChangeChannel.publish({ from, to });
 	}
 
-	// The runner the bound `sql` tag uses. Wraps the pool-bound runner
-	// with the Client-state gate per ADR-0018:
-	// - `pending` → ClientNotConnectedError
-	// - `draining` / `destroyed` → ClientClosedError
-	// - `open` → delegate to poolRunner
-	//
-	// Capture the state machine (not `const self = this`, not a snapshot) so
-	// each `run()` reads the current state through `is()` rather than a
-	// construction-time value.
-	#runner(): RequestRunner {
-		const inner = poolRunner(this.#pool);
-		const sm = this.#sm;
-		return {
-			run(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
-				return (async function* () {
-					if (sm.is('pending')) {
-						throw new ClientNotConnectedError();
-					}
-					if (!sm.is('open')) {
-						const state = sm.state;
-						throw new ClientClosedError(`client is ${state}`, { state: state as PoolClosedState });
-					}
-					for await (const event of inner.run(req, signal)) {
-						yield event;
-					}
-				})();
-			},
-		};
-	}
-
-	// Pool-acquire wrapper used by `sql.acquire()`. Gates on the Client's
-	// state so `await sql.acquire()` rejects with the same lifecycle
-	// errors the tag would (per ADR-0018). The pool's own state-gating
-	// kicks in for `draining` / `destroyed` — no need to duplicate; we
-	// only handle the `pending` case (Client knows about it; pool does
-	// not, since it was opened by the Client's own connect()).
+	// The one way that queries, `sql.acquire()` and `sql.transaction()` get a
+	// connection, so all three reject with the same lifecycle errors
+	// (ADR-0018): `pending` → ClientNotConnectedError, `draining` /
+	// `destroyed` → ClientClosedError. The pool can also close while an
+	// acquire waits; its PoolClosedError becomes ClientClosedError here
+	// (ADR-0011: the pool's error vocabulary does not reach the consumer).
 	#acquire(): (signal?: AbortSignal) => Promise<PooledConnection> {
 		return async (signal?: AbortSignal): Promise<PooledConnection> => {
-			if (this.#sm.is('pending')) {
-				throw new ClientNotConnectedError();
+			if (this.#sm.is('pending')) throw new ClientNotConnectedError();
+			if (!this.#sm.is('open')) throw this.#closedError();
+			try {
+				return await this.#pool.acquire(signal);
+			} catch (err) {
+				if (!(err instanceof PoolClosedError)) throw err;
+				throw new ClientClosedError(`client is ${err.state}`, { state: err.state, cause: err });
 			}
-			if (!this.#sm.is('open')) {
-				const state = this.#sm.state;
-				throw new ClientClosedError(`client is ${state}`, { state: state as PoolClosedState });
-			}
-			return this.#pool.acquire(signal);
 		};
 	}
 }

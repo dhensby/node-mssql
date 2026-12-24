@@ -41,6 +41,7 @@ import type { ColumnMetadata, ExecuteRequest, ResultEvent } from '../driver/inde
 import { AbortError, abortErrorFromSignal, TimeoutError } from '../errors/index.js';
 import type { EnvChange, InfoMessage, QueryMeta } from './meta.js';
 import type { RequestRunner } from './runner.js';
+import { setOwn } from './shape-row.js';
 
 // Internal mutable trailer accumulator. Public `QueryMeta` is the readonly
 // view returned from `.meta()` / `.result()` / `.run()`.
@@ -482,7 +483,7 @@ export class ResultStream {
 				t.rowsAffectedPerStatement.push(event.rowsAffected);
 				return;
 			case 'output':
-				t.output[event.name] = event.value;
+				setOwn(t.output, event.name, event.value);
 				return;
 			case 'returnValue':
 				t.returnValue = event.value;

@@ -46,6 +46,7 @@
 
 import type { ColumnMetadata, ResultEvent } from '../driver/index.js';
 import { StateError } from '../errors/index.js';
+import { shapeRow } from './shape-row.js';
 
 /**
  * Map a rowset-element tuple to the buffered-await result type:
@@ -317,23 +318,4 @@ export class Rowsets<Tuple extends readonly unknown[] = readonly unknown[]> impl
 			await streamIter.return?.();
 		}
 	}
-}
-
-// Build an object row from a `values` tuple plus the latest column
-// metadata. Last-wins on duplicate names is a natural fallout of
-// object-key assignment (ADR-0007). Mirrors the helper in `query.ts`.
-// Duplicated rather than imported to keep the rowsets module self-
-// contained — a single 6-line function is cheaper than a cross-module
-// dependency.
-function shapeRow<T>(
-	values: readonly unknown[],
-	columns: readonly ColumnMetadata[],
-): T {
-	const obj: Record<string, unknown> = {};
-	for (let i = 0; i < columns.length; i++) {
-		const col = columns[i];
-		if (col === undefined) continue;
-		obj[col.name] = values[i];
-	}
-	return obj as T;
 }

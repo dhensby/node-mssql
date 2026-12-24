@@ -1539,3 +1539,70 @@ describe('Query — cancel between reads', { timeout: 5_000 }, () => {
 		});
 	});
 });
+
+// ─── Statements that return no rows ─────────────────────────────────────────
+
+describe('Query — row terminals over a batch with row-less statements', () => {
+	const batch: ResultEvent[] = [
+		{ kind: 'rowsetEnd', rowsAffected: 2 },
+		{ kind: 'metadata', columns: [{ name: 'n' }] },
+		{ kind: 'row', values: [1] },
+		{ kind: 'rowsetEnd', rowsAffected: 1 },
+		{ kind: 'rowsetEnd', rowsAffected: 0 },
+		{ kind: 'done' },
+	];
+
+	test('.all() accepts one rowset among them', async () => {
+		const { runner } = fakeRunner(batch);
+		const q = new Query<{ n: number }>({ runner, request: stmt('insert …; select …; print …') });
+		assert.deepEqual(await q.all(), [{ n: 1 }]);
+		assert.deepEqual(q.meta().rowsAffectedPerStatement, [2, 1, 0], 'every statement should keep its count');
+	});
+
+	test('.rowsets() yields only the statements that returned a rowset', async () => {
+		const { runner } = fakeRunner(batch);
+		const q = new Query({ runner, request: stmt('insert …; select …; print …') });
+		assert.deepEqual(await q.rowsets(), [[{ n: 1 }]]);
+	});
+
+	test('an error from an earlier statement is not hidden by MultipleRowsetsError', async () => {
+		const failure = new Error('raised first');
+		const runner: RequestRunner = {
+			run() {
+				return (async function* () {
+					yield* batch;
+					throw failure;
+				})();
+			},
+		};
+		const q = new Query({ runner, request: stmt('raiserror …; select …') });
+		await assert.rejects(() => q.all(), failure);
+	});
+});
+
+// ─── Names that clash with Object.prototype ─────────────────────────────────
+
+describe('Query — column and output names from the server', () => {
+	test('a column named __proto__ is stored as a value', async () => {
+		const { runner } = fakeRunner([
+			{ kind: 'metadata', columns: [{ name: '__proto__' }, { name: 'constructor' }] },
+			{ kind: 'row', values: [{ admin: true }, 'c'] },
+			{ kind: 'done' },
+		]);
+		const [row] = await new Query<Record<string, unknown>>({ runner, request: stmt('q') });
+		assert.ok(row);
+		assert.equal(Object.getPrototypeOf(row), Object.prototype, 'the prototype should be unchanged');
+		assert.equal(row['admin'], undefined, 'the value should not be inherited from');
+		assert.deepEqual(Object.keys(row), ['__proto__', 'constructor']);
+	});
+
+	test('an output parameter named __proto__ is stored as a value', async () => {
+		const { runner } = fakeRunner([
+			{ kind: 'output', name: '__proto__', value: { admin: true } },
+			{ kind: 'done' },
+		]);
+		const { output } = await new Query({ runner, request: stmt('q') }).run<Record<string, unknown>>();
+		assert.equal(Object.getPrototypeOf(output), Object.prototype, 'the prototype should be unchanged');
+		assert.deepEqual(Object.keys(output), ['__proto__']);
+	});
+});

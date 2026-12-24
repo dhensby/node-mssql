@@ -31,6 +31,7 @@ import type { QueryMeta } from './meta.js';
 import { ResultStream } from './result-stream.js';
 import { Rowsets } from './rowsets.js';
 import type { RequestRunner } from './runner.js';
+import { shapeRow } from './shape-row.js';
 
 export interface QueryOptions {
 	readonly runner: RequestRunner
@@ -335,14 +336,16 @@ export class Query<T = unknown> implements
 
 	// Row-consuming layer over the collector's event stream. Yields shaped
 	// rows. Throws `MultipleRowsetsError` if a second metadata token arrives —
-	// ADR-0006's "row-promising terminals" contract.
+	// ADR-0006's "row-promising terminals" contract. Only metadata marks a
+	// rowset: statements that return no rows (DECLARE, INSERT, PRINT, a
+	// RAISERROR) also produce a `rowsetEnd`, and one of those before a SELECT
+	// doesn't make the SELECT a second rowset.
 	async *#consumeRows(events: AsyncIterable<ResultEvent>): AsyncIterableIterator<T> {
-		let firstRowsetEnded = false;
 		let columns: readonly ColumnMetadata[] | null = null;
 		for await (const event of events) {
 			switch (event.kind) {
 				case 'metadata':
-					if (firstRowsetEnded) {
+					if (columns !== null) {
 						throw new MultipleRowsetsError(MULTIPLE_ROWSETS);
 					}
 					columns = event.columns;
@@ -359,30 +362,11 @@ export class Query<T = unknown> implements
 						? (event.values as T)
 						: shapeRow<T>(event.values, columns);
 					break;
-				case 'rowsetEnd':
-					firstRowsetEnded = true;
-					break;
-				// Trailer events (output / returnValue / info / print /
+				// Trailer events (rowsetEnd / output / returnValue / info / print /
 				// envChange) are accumulated by the collector via stream
 				// observation; this layer doesn't need to react. `done` is the
 				// natural-end marker — also a no-op here.
 			}
 		}
 	}
-}
-
-// Build an object row from a `ResultEvent.values` tuple plus the latest
-// column metadata. Last-wins on duplicate names is a natural fallout of
-// object-key assignment (ADR-0007).
-function shapeRow<T>(
-	values: readonly unknown[],
-	columns: readonly ColumnMetadata[],
-): T {
-	const obj: Record<string, unknown> = {};
-	for (let i = 0; i < columns.length; i++) {
-		const col = columns[i];
-		if (col === undefined) continue;
-		obj[col.name] = values[i];
-	}
-	return obj as T;
 }

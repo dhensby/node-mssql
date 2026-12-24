@@ -51,6 +51,8 @@ The portable shape covers the network-and-login-time keywords from the .NET `Sql
 
 Timeouts deliberately do not live on `Transport`. A single client-level `defaultTimeout` covers pool acquire, TDS login, and first-byte wait as one combined budget; per-call deadlines use `.signal(AbortSignal.timeout(…))`. Having driver-specific transport timeouts alongside would reintroduce exactly the two-mental-models problem the unified timeout was written to avoid. Driver-internal handshake knobs that are genuinely unique to a driver (tedious's `options.connectTimeout` for a background maintenance connection, etc.) go through `transport.native`.
 
+A driver that cannot honour a field rejects it with `TypeError` before it connects. `@tediousjs/mssql-tedious` rejects `serverCertificate`, `native`, and `port` together with `instance` (tedious accepts only one of the two).
+
 Drivers translate these to their native shapes inside `open()` ([ADR-0010](0010-driver-port.md)):
 
 - `tedious` maps `{ kind: 'password' }` to its `authentication.type: 'default'`, `{ kind: 'accessToken' }` to `'azure-active-directory-access-token'`, etc.

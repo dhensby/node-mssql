@@ -83,11 +83,15 @@ Semantics:
   const rows = await q.all()
   const meta = q.meta()
   ```
-- `q.meta()` throws `TypeError` if **the stream has not yet terminated** — no terminal has fired, or a terminal has fired but the stream is still draining. The exception fires synchronously at the call site, so the stack trace points at the misuse. Inside a `for await` loop, calling `meta()` mid-loop throws (the stream has not terminated until the loop completes). This matches the broader JS pattern of sync state-inspection on async-collected data — `Response.headers`, `xhr.getAllResponseHeaders()`, Node streams' `readableEnded`.
+- `q.meta()` throws `StateError` ([ADR-0017](0017-error-taxonomy.md)) if **the stream has not yet terminated** — no terminal has fired, or a terminal has fired but the stream is still draining. The exception fires synchronously at the call site, so the stack trace points at the misuse. Inside a `for await` loop, calling `meta()` mid-loop throws (the stream has not terminated until the loop completes). This matches the broader JS pattern of sync state-inspection on async-collected data — `Response.headers`, `xhr.getAllResponseHeaders()`, Node streams' `readableEnded`.
 - On non-natural exit (`AbortSignal`, iterator `return()`, early termination, error mid-stream), the stream terminates and meta state is populated with `completed: false`. Inside the catch block (or after a `for await` `break`), `q.meta()` returns synchronously with whatever trailer data arrived before the exit — useful for "what info messages did I get before the abort?" debugging. The consumer already has the catch-site error (or knows they broke) for the *what happened* question; meta exists to expose the trailer data, not to re-state outcome the caller can see from control flow.
 - Inline `` await sql`...` `` users who discard the `Query` reference lose access to meta. That is the expected trade-off for the one-liner ergonomics; holding the reference is one extra line.
 - Live, per-query mid-stream message access is not first-class in v13.0 — see §Info messages.
 - Typing flows from the query source: the procedure builder parameterises `O` from its `.output()` / `.inout()` declarations, so `q.meta().output.x` is typed without the user having to restate it at the call site.
+
+### Identity columns
+
+Column metadata describes an identity column by the type that it holds, plus an `identity: true` flag. `type` is always the base `SqlKind` ([ADR-0019](0019-sql-type-system.md)): an `int identity` column has the kind `int` on every driver, even where the native driver reports `int identity` as a type of its own. Decoding and decode overrides then treat it like any other `int` column.
 
 ### Duplicate column names — last-wins, with `.raw()` as the escape hatch
 
@@ -115,8 +119,8 @@ The SQL-side fix remains explicit aliasing (`SELECT a.id AS a_id, b.id AS b_id`)
 SQL Server sends three kinds of side-channel messages during a request:
 
 - **info** — severity ≤ 10 non-print messages (truncation warnings, deprecation notices, `sys.messages` informational entries).
-- **print** — T-SQL `PRINT` output and `RAISERROR` with severity 0. Often used for procedural debug.
-- **envChange** — session-level state changes the driver reports (database, language, collation, packet size, isolation level). The pool does not react to these; consumers who need state consistency when a connection is returned to the pool configure a client-level `onRelease` hook, not automatic invalidation.
+- **print** — T-SQL `PRINT` output and `RAISERROR` with severity 0. Often used for procedural debug. The rule for a driver is: class 0 **and** number 0 or 50000. Class alone is not enough, because the server also reports its own notices, such as 5701 ("Changed database context"), with class 0. Those are `info`.
+- **envChange** — `oldValue` is optional, because some changes have no old value. These are session-level state changes that the driver reports (database, language, collation, packet size, isolation level). The pool does not react to these; consumers who need state consistency when a connection is returned to the pool configure a client-level `onRelease` hook, not automatic invalidation.
 
 These three are kept separate because they have different meanings and different consumer needs; mssql v12 collapses the first two into a single `info` event which is a downgrade we do not want to carry forward.
 

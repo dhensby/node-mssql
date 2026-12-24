@@ -67,8 +67,15 @@ class QueryError extends MssqlError {
   readonly serverName?: string     // server that produced the error
   readonly procName?: string       // stored procedure name, if inside one
   readonly lineNumber?: number     // 1-based line within the batch/proc
+  readonly serverErrors: readonly ServerErrorDetails[]  // every error of the request, in order
 }
 ```
+
+**Several errors in one request.** One request can produce more than one server error. For example, a foreign key that refers to a missing table gives 1767 and then 1750. The **first** error is the primary one: it sets `number`, `message` and the class of the error, because the later ones are often only consequences (1750 is "Could not create constraint. See previous errors."). `serverErrors` holds all of them in the order in which they arrived, including the first, so it always has at least one entry. A native wrapper such as `AggregateError` stays on `cause` and is never the error that the caller catches.
+
+This differs from v12, where the **last** error became the `RequestError` and the ones before it were in `precedingErrors`. The migration guide must say so: code that reads `err.number` can see a different number.
+
+**The message is the server's text.** A driver removes prefixes that its native library adds, such as `[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]`, so that `message` is the same on every driver. The original text stays on `cause`. `number` is set only from a number that the server sent, never from a code of the native driver.
 
 Matching a specific server error is a programmatic check against `.number` — for example, `e instanceof ConstraintError && e.number === 2627` for a duplicate-key violation. We do not mirror SQL Server's error-number space in classes — there are thousands of `sys.messages` entries and any useful taxonomy would need to live in docs, not types. Classes exist where users branch on them *programmatically* and need autocomplete; numbers exist where users branch on the specific code.
 
@@ -174,7 +181,13 @@ The two-class split respects the domain boundaries: the pool knows about pools (
 
 Calling a method the target's current state forbids is a programming error, not a recoverable runtime condition: a tag or lifecycle call on a settled transaction, a terminal on a disposed or already-consumed `Query`, a query on a released `ReservedConn`, `.meta()` before the stream has terminated, or configuring a transaction / acquire builder after it has started. These raise `StateError` — a direct `MssqlError` subclass — so they sit in the library taxonomy (`instanceof MssqlError` catches them) and carry the standard correlation ids, rather than escaping as a bare `TypeError`. It is not meant to be caught and retried; the fix is to not make the call in that state.
 
-`TypeError` stays reserved for genuine argument / type errors — an unsupported parameter JS type, an invalid savepoint identifier — which are *not* `MssqlError`s, matching the Node convention that a `TypeError` signals a programmer passing the wrong kind of value rather than a lifecycle misuse.
+`TypeError` stays reserved for genuine argument / type errors — an unsupported parameter JS type, a value that its SQL type cannot hold, an invalid parameter name, isolation level or savepoint identifier, a `Transport` field that the driver does not support — which are *not* `MssqlError`s, matching the Node convention that a `TypeError` signals a programmer passing the wrong kind of value rather than a lifecycle misuse.
+
+v12 reported most of these as `RequestError` or `TransactionError` with the code `EINJECT`, `EARGS` or `EPARAM`. The migration guide must map each of those codes to `TypeError`.
+
+### `TransactionError` — the server has ended the transaction
+
+When the server ends a transaction by itself, every later query, savepoint and `commit()` on the `Transaction` rejects with `TransactionError`, and its `cause` is the server error that ended it ([ADR-0006](0006-queryable-api.md)). This is not a `StateError`: the caller did nothing wrong, and running the whole transaction again can be the right response.
 
 ### `AbortError` and `TimeoutError` — in-family, with the `name` convention preserved
 

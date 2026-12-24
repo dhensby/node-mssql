@@ -60,6 +60,12 @@ A tag is never a `SqlType` by itself — calling it is what produces the `SqlTyp
 
 Parameterised tags must be given their parameters in that call — there is no defaulted form. That removes the silent-truncation class of bug by construction: there is no `VARCHAR(8000)` / `NVARCHAR(4000)` default that a longer value quietly overflows, and no `DECIMAL(18, 0)` default that quietly drops fractions — and `Decimal` is not a special case, because the no-defaults rule applies to every parameterised tag. If a caller has gone to the trouble of naming the type, naming its precision is no extra burden; to skip specifying a type at all, omit the tag and let value inference apply (`string → NVarChar('max')`, etc.).
 
+### A `SqlType` is valid when it exists
+
+A tag checks its arguments when it is called, and returns a frozen object. A length, precision or scale that SQL Server does not accept (`types.VarChar(9000)`, `types.Decimal(39, 0)`, `types.NVarChar(0)`, `types.VarChar('50')`) throws `TypeError` at that line. The check is in one place, so it covers every use of the type: input, output and in-out parameters, prepared statements, TVP columns and bulk columns. `userType` must be a valid multi-part type name.
+
+These values become part of declaration text such as `@p varchar(50)`, so nothing that has not been checked can reach a driver.
+
 ### JS-value-to-SqlType inference for tagged templates
 
 For tagged-template parameters (`` sql`select * from t where x = ${value}` ``), the kernel infers `SqlType` from the JS value's runtime shape:
@@ -75,6 +81,8 @@ For tagged-template parameters (`` sql`select * from t where x = ${value}` ``), 
 | `Date` | `DateTime2(7)` |
 | `Buffer` / `Uint8Array` | `VarBinary('max')` |
 | `null` / `undefined` | `NVarChar('max')` `NULL` (see *NULL and typed NULL* below) |
+
+A value that has no SQL value rejects with a `TypeError` that names the parameter, before anything is sent: an invalid `Date`, `NaN`, `Infinity` and `-Infinity`, a `bigint` outside the `BigInt` range, a plain object, a symbol or a function.
 
 The choices follow conservative defaults that round-trip the JS value losslessly. Where the caller knows the exact type, they wrap the value with the `types.typed(type, value)` helper:
 
@@ -98,6 +106,14 @@ Drivers MUST support the full v13 `SqlType` set ([ADR-0010](0010-driver-port.md)
 
 - `tedious` maps `SqlKind` to its `TYPES.*` constants and applies length / precision / scale.
 - `msnodesqlv8` maps `SqlKind` to ODBC SQL type bindings (`SQL_INTEGER`, `SQL_VARCHAR`, etc.).
+
+Three cases need care in every adapter:
+
+- **`'max'`.** The adapter translates it to what its native driver uses for a max type (for tedious, a length of 65535).
+- **Empty binary values.** An empty `Uint8Array` is a value, not `NULL`. It must be declared with a length of at least 1, because the server rejects `varbinary(0)`.
+- **Typed `NULL`.** A `NULL` is bound with its declared type, not with a type that the native driver guesses.
+
+`Variant` is `sql_variant` in every declaration and in column metadata.
 
 Decoded rows return JS values matching the tag's `_brand`. On encode, the driver honours the declared type — rounding scale to fit, as SQL Server does on assignment — rather than imposing a stricter library-level gate; a value whose integer part genuinely overflows the declared precision surfaces the server's arithmetic-overflow error. The library never pre-emptively rejects a value for precision, which would make it unusable for high-precision data.
 
@@ -146,6 +162,20 @@ const client = createClient({
 **Why per-client and not global:** a process-wide mapping is mutable state shared by every consumer in the process. Any module — including a transitive dependency that happens to use this library — can rewire decoding for everyone else's queries; registration must win the import-order race to run before the first query; two clients with different needs (a reporting client decoding `decimal` to a `Big`, an app client happy with `number`) cannot be expressed; and parallel tests cannot isolate their mappings. pg's global `setTypeParser` is the cautionary tale, and pg itself later grew a per-client escape (`new Pool({ types })`) because the global hurt. The per-client cost is one argument — define the handler object once at application scope and pass it to each `createClient` — which keeps v12's set-once-for-the-app ergonomics without the process-global hazard.
 
 **Encode resolution order:** an explicit `types.typed(type, value)` always wins; otherwise the `encode` stack runs first-match-wins; otherwise the built-in inference table applies. A custom JS type therefore round-trips by registering both halves — an `encode` rule that serialises it to a `SqlType` + wire-encodable value, and a `decode` override (keyed by the resulting `SqlKind`) that reconstructs it.
+
+**What a decode override receives** is fixed for each kind and is the same on every driver, because an override replaces the last step of decoding only:
+
+| Kind | Value that the override receives |
+|---|---|
+| `decimal`, `numeric`, `money`, `smallMoney` | `string`, with every digit |
+| `bigInt` | `bigint` |
+| `datetime2`, `datetimeoffset`, `time` | `Date` with the sub-millisecond remainder |
+| `geometry`, `geography` | the parsed object |
+| every other kind | the default JS value of the kind |
+
+An override is not called for `NULL`.
+
+**An override that throws fails the query and keeps the connection.** The query rejects with what the override threw, no more overrides are called, and the request is cancelled and its connection released in the normal way ([ADR-0023](0023-request-runner.md)). The exception never enters the native driver, which could take it for a protocol failure.
 
 **Decode is per-`SqlKind`, not per-column.** Result columns are not user-typed, so a decode override applies to every value of that kind in the result — the same granularity as v12's `valueHandler` and pg's `setTypeParser`. Per-column shaping is the caller's own post-processing or a SQL-side `CAST`.
 

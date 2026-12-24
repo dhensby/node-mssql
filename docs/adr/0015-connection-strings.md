@@ -22,6 +22,16 @@ SQL Server connection strings exist in multiple dialects — ODBC, ADO.NET, JDBC
 
 **Keyed values are normalised to the library-internal canonical form** at parse time. The parser absorbs the case-and-spelling variability idiomatic to SQL Server connection strings — `ApplicationIntent=ReadOnly` (canonical PascalCase per ADO.NET) lands as `applicationIntent: 'readOnly'` (the camelCase the `Transport` type accepts per [ADR-0012](0012-credential-and-transport.md)); enum-typed values that the API surface holds to strict lowercase (e.g. isolation-level keywords if/when they enter the connection-string vocabulary) get the same parser-side normalisation. The user-facing API is held strictly to the TypeScript literal type's spelling — direct calls with the wrong casing throw `TypeError` — but a connection string pasted from Azure portal, sysadmin docs, or a `.env` file works as-is without rewriting.
 
+**A value is accepted, treated as not set, or rejected. It is never guessed.** A connection string is text, and a wrong guess can give a weaker connection than the writer asked for. The rules apply to every key:
+
+- **An empty value means "not set".** `Encrypt=;` and `Encrypt={ };` give the same result as a string without the key, so the driver's secure default applies. The pair that follows is still read.
+- **An unknown value for a known key throws `TypeError`** and names the key. It is not read as `true` or `false`.
+- **`Encrypt`** accepts `true` / `yes` / `mandatory`, `false` / `no` / `optional`, and `strict`, without regard to case. `strict` gives `encrypt: { strict: true }`.
+- **`ApplicationIntent`** is read without regard to case.
+- **A number key accepts only a complete integer** in the range of the key. `8000abc`, `1e3` and `NaN` are rejected.
+- **No default of the parser library reaches the result.** The parsed config has only the keys that the string has.
+- **An error names the key and never repeats the value of a secret key**, such as `Password`. Error text goes into logs.
+
 **Format support** — canonical SQL Server semicolon-delimited (ADO.NET / ODBC), JDBC-style, URI-style (`mssql://user:pass@host:port/dbname?…`), etc. — is a `@tediousjs/connection-string` concern, not this ADR's. The integration model documented here works with whatever formats the parser supports. If we want richer format support than the parser currently offers, that's a refactor of the parser library, scoped separately from this ADR.
 
 **Usage**:

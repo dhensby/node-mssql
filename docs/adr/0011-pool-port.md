@@ -132,6 +132,8 @@ Drivers implement `ping()` however their protocol allows cheaply. `tedious` send
 
 The `Queryable` passed into `onAcquire` / `onRelease` exposes this as `sql.ping()` for ergonomic hook bodies. Users can of course issue `` sql`SELECT 1`.run() `` directly; `ping()` is a documented shortcut and also the cheapest possible check for drivers that implement it as a non-query TDS packet.
 
+`ping()` is a check on demand. The port also reports a lost connection without one: `Connection` emits `close` when it ends for any reason ([ADR-0010](0010-driver-port.md)). A pool must listen for it, drop the connection from its idle set, and open a new one when it is needed. The built-in single-connection pool does this. A connection that emits `close` while it is in use is destroyed on release and is not returned to the idle set.
+
 This addresses [tediousjs/node-mssql#1834](https://github.com/tediousjs/node-mssql/issues/1834) — "provide a way to check if a pooled connection is alive without doing a full query" — by adding the primitive at the driver port and making it available where pooled users actually consume it.
 
 ### Pool options — portable interface

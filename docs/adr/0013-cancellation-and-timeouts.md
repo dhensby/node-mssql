@@ -13,7 +13,7 @@ v12 has two ways to stop an in-flight request:
 
 Composing these is error-prone — issue #1529 tracks "per-request timeout" specifically because no clean mechanism exists. Meanwhile, the rest of the Node ecosystem has converged on `AbortSignal` for cancellation, `AbortSignal.timeout(ms)` for deadlines, and `AbortSignal.any([...])` for composition (Node 20.3+, below our Node floor — [ADR-0003](0003-runtime-targets.md)).
 
-The v13 design uses `AbortSignal` exclusively. No bespoke `.cancel()`, no `.timeout()` sugar, no abstracting `AbortSignal` away. Users already know the primitive; we just honour it.
+The v13 design uses `AbortSignal` as the one mechanism. No `.timeout()` sugar, no abstracting `AbortSignal` away. `Query.cancel()` exists as a shorthand, and it aborts a signal that the `Query` owns. Users already know the primitive; we just honour it.
 
 ## Decision
 
@@ -32,11 +32,13 @@ Behaviour when a signal aborts:
 1. Core calls the driver's cancel path ([ADR-0010](0010-driver-port.md)) — `request.cancel()` on tedious, equivalent on msnodesqlv8.
 2. The terminal rejects with an `AbortError` (`name: 'AbortError'`, matching `fetch` / Node convention) — or `TimeoutError` if `signal.reason` was a `'TimeoutError'`-named `DOMException` from `AbortSignal.timeout()`.
 3. Core publishes the outcome on the terminal's tracingChannel: `error` for `TimeoutError`, `asyncEnd` with `reason: 'cancelled'` for `AbortError`.
-4. The connection is returned to the pool. The default session-reset behaviour on release ([ADR-0011](0011-pool-port.md) / issue #1483) calls `Connection.reset()` before the next acquire.
+4. The connection is returned to the pool, after the driver has confirmed that the request has ended. The terminal settles after that, so an abort can take one network round trip or longer ([ADR-0023](0023-request-runner.md)). The default session-reset behaviour on release ([ADR-0011](0011-pool-port.md) / issue #1483) calls `Connection.reset()` before the next acquire.
 
 ### Default timeout — wall-clock for buffered terminals
 
 `createClient({ defaultTimeout: 30_000 })` configures a wall-clock timeout that applies to **buffered terminals**: `await` / `.all()` / `.run()` / `.result()` / `.rowsets()` awaited, and scope-factory acquires (`sql.acquire()`, `sql.transaction()`, `tx.savepoint()`). The timer starts when the terminal fires and runs for the entire query lifetime — there is no first-byte disarm. This matches the wall-clock model that .NET `SqlCommand.CommandTimeout`, JDBC `Statement.setQueryTimeout`, and pg `query_timeout` use, so users coming from those libraries find the behaviour unsurprising.
+
+**No timeout of the native driver reaches a query.** A native driver can have its own default, such as the 15 seconds of tedious. The adapter turns it off, so `defaultTimeout` and signals are the only deadlines.
 
 **Default value is `0`, which means disabled.** Users opt in to a wall-clock safety net by setting a positive value; users who don't set it get no library-imposed deadline.
 
@@ -137,7 +139,7 @@ A signal supplied at scope creation acts as a **scope-level enforcement point** 
 
 **`CancellationToken` / custom primitive.** Rejected — the ecosystem is on `AbortSignal`. Any new primitive is immediate tech debt.
 
-**Expose `request.cancel()` directly on `Query`.** Considered for parity with v12. Rejected because it is redundant with `AbortSignal` and creates two ways to do the same thing. Users who want imperative cancel can create an `AbortController`, wire its signal, and call `.abort()`.
+**No `Query.cancel()`, only `AbortSignal`.** This ADR first rejected the method because an `AbortController` can do the same. [ADR-0008](0008-query-lifecycle-and-disposal.md) then gave `Query` a `.dispose()` that must cancel, so the mechanism is there in any case, and `.cancel()` is its explicit name. It is not a second cancellation path: `.cancel()` aborts a signal that the `Query` owns, which is composed with the consumer's signal.
 
 ## References
 

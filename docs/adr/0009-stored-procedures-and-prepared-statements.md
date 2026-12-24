@@ -96,6 +96,17 @@ Semantics:
 
 `PreparedStatement` extends `Query<T>` symmetrically with `Procedure`. If no `.input()` slots have been declared, the statement is directly awaitable — `await sql.prepare('select 1')` works the same way `await sql.procedure('sp_list_users')` does. If inputs have been declared, the type system requires `.bind({...args})` before any terminal compiles (the runtime would also reject; the types catch it earlier). The interface stays consistent across the two template kinds: declare your inputs, bind your args, await. No-args is no ceremony.
 
+### Rules for the prepared lifecycle
+
+- **One queue per connection.** `prepare`, `execute` and `unprepare` go through the queue of the scope that holds the connection ([ADR-0023](0023-request-runner.md)). A statement that is prepared on a `Transaction` or a `ReservedConn` shares the queue of that scope and does not take a second connection.
+- **An `unprepare` that fails closes the connection.** Dispose still settles, and it clears the statement's state. Outside a transaction, the connection is destroyed and does not return to the pool with a handle on it. Inside a transaction, the connection is marked, so that the transaction can still commit or roll back, and is destroyed when the transaction releases it.
+- **The live-transaction check applies.** An execution on a statement that belongs to a transaction is refused when the server has ended that transaction ([ADR-0006](0006-queryable-api.md)).
+- **An abort during an execution reaches the transaction.** A signal on the transaction also cancels a prepared execution that is in progress ([ADR-0013](0013-cancellation-and-timeouts.md)).
+
+### Initial values of `.inout()` parameters
+
+Only `null` and `undefined` mean "no initial value". `0`, `''` and `false` are values, and they are sent.
+
 ## Consequences
 
 - Stored procedures and prepared statements share one builder surface (`.input()` / `.output()` / `.inout()` / `.bind()`) and both extend `Query` — consumers written against `Query` accept either without change.

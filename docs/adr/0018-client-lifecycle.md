@@ -81,10 +81,16 @@ This is the standard graceful-shutdown pattern. Most apps call it on SIGTERM / S
 `client.destroy()` calls `pool.destroy()`. Semantics:
 
 1. State transitions directly to `'destroyed'`.
-2. **All in-flight work is aborted.** Queued acquires reject with `PoolClosedError({ state: 'destroyed' })` → `ClientClosedError({ state: 'destroyed' })`. In-flight queries are driver-cancelled; their terminals reject with `AbortError`.
+2. **All in-flight work is aborted.** Queued acquires reject with `PoolClosedError({ state: 'destroyed' })` → `ClientClosedError({ state: 'destroyed' })`. The connections of in-flight queries are closed, and their terminals reject with `ConnectionError`. `AbortError` is only for a cancel that the caller asked for on that query ([ADR-0017](0017-error-taxonomy.md)), so code that ignores its own aborts does not also ignore a shutdown.
 3. Connections close immediately.
 
 Use this for shutdown deadlines, runaway processes, or test teardown where waiting for graceful drain isn't acceptable. Most production code uses `close()`.
+
+### `close()` and `destroy()` during `connect()`
+
+The client can be closed while `connect()` is in progress. The client becomes `'destroyed'` at once, `connect()` rejects with `ClientClosedError`, and a connection that the driver finishes opening after that is closed and never used. `close()` and `destroy()` resolve when that teardown is complete, so no session stays open on the server.
+
+A listener that throws does not stop the teardown. The pool is closed first, and then the exception is passed on ([ADR-0014](0014-diagnostics.md)).
 
 ### State model
 
@@ -92,7 +98,7 @@ The client surfaces state as `client.state: 'pending' | 'open' | 'draining' | 'd
 
 ```
 pending  → open       (connect() resolves)
-pending  → destroyed  (connect() rejects, or destroy() called from pending)
+pending  → destroyed  (connect() rejects, or close() / destroy() called from pending)
 open     → draining   (close() called)
 open     → destroyed  (destroy() called)
 draining → destroyed  (drain completes naturally, or destroy() called concurrently)
@@ -134,7 +140,8 @@ The full node `EventEmitter` API is available (`on`, `once`, `off`, `addListener
 | Connect failure | `ConnectionError` / `CredentialError` | rejection of `client.connect()` |
 | Query during normal operation | various ([ADR-0017](0017-error-taxonomy.md)) | rejection of the query terminal |
 | Query / new acquire after `close()` or `destroy()` | `ClientClosedError({ state })` | rejection of the query terminal / acquire |
-| In-flight query during `destroy()` | `AbortError` (driver-cancelled) | rejection of the query terminal |
+| In-flight query during `destroy()` | `ConnectionError` (its connection was closed) | rejection of the query terminal |
+| `connect()` in progress when `close()` or `destroy()` is called | `ClientClosedError({ state })` | rejection of `client.connect()` |
 | New acquire racing `close()` | `ClientClosedError({ state })` | rejection of the acquire / query terminal |
 
 ## Consequences

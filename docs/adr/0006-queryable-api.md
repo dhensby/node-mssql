@@ -51,6 +51,8 @@ for await (const user of sql`select * from users`) { ... }
 
 **Single-rowset *consuming* terminals throw on multi-rowset.** If a query using `.all`, `.iterate`, `.raw`, or the default `await` / `for await` encounters a second rowset boundary, it rejects with `MultipleRowsetsError` pointing at `.rowsets()`. Silent concatenation would lose structure; silent first-rowset-only would lose data; failing loud forces the user to be explicit when a query they expected to be single-rowset isn't.
 
+Only column metadata starts a rowset. A statement that returns no columns (`INSERT`, `UPDATE`, `DECLARE`, `PRINT`) adds a row count to the trailer and is not a rowset, so a batch that has several of these and one `SELECT` is a single-rowset query.
+
 `MultipleRowsetsError` fires only for terminals that are **actively presenting rows to the caller** across a rowset boundary. Drain-only paths — `.run()` — are deliberately oblivious to rowset boundaries: they are draining the response to clear the request, not promising any shape to the caller, so a second rowset boundary is indistinguishable from a normal row boundary to them. `MultipleRowsetsError` is the concern of *row-shape-promising* terminals only.
 
 `MultipleRowsetsError` is a non-recoverable terminal failure: the promise rejects (or the iterator throws) and the query is done. There is no "catch and continue" path — by the time the error fires, we have already passed at least one rowset boundary, so the single-rowset contract the terminal promised is broken. Users who want to continue processing past the boundary switch terminal to `.rowsets()`. For the async-iterable terminals (default `for await`, `.iterate()`, `.raw()`), catching inside the `for await` loop does not trigger the iterator's `return()` — but by the time control re-enters the loop the generator has thrown, so the iterator is already done; there is no resume. This is an intentional design choice over a recoverable variant: the recovery path would require buffering state across rowset boundaries the single-rowset terminal explicitly does not want to carry.
@@ -155,6 +157,22 @@ Supported levels: `'read uncommitted'`, `'read committed'`, `'repeatable read'`,
 
 **Savepoints inherit.** Savepoints share the transaction's isolation level — the protocol has no per-savepoint override. So `.isolationLevel()` lives on `sql.transaction()` only; there is nothing to set on `tx.savepoint()` (see "Savepoints" below).
 
+### A transaction that the server has ended
+
+SQL Server can end a transaction without a `ROLLBACK` from the client: with `XACT_ABORT ON`, on a deadlock, or when the batch itself runs `ROLLBACK`. The server then continues in autocommit mode. Without a check, the next statement in the `await using` block would run and be committed on its own, outside the transaction that the caller believes in.
+
+The kernel therefore reads `Connection.inTransaction` ([ADR-0010](0010-driver-port.md)) after each operation. When the transaction has gone:
+
+- `tx.state` becomes `'aborted'`.
+- Every later query, savepoint and `commit()` rejects with `TransactionError` and sends nothing. Its `cause` is the server error that ended the transaction, when there was one.
+- `rollback()` and disposal succeed and send nothing, because there is nothing left to roll back.
+
+**A failed `BEGIN`, `COMMIT` or `ROLLBACK` can leave the transaction open.** When the connection still has an open transaction after one of these fails, the kernel closes the connection and does not return it to the pool. The next borrower can never inherit the transaction. If the transaction was opened on a `ReservedConn`, that scope ends too.
+
+**Disposal never rejects.** An error from the implicit `ROLLBACK` would replace the error that made the block exit. A caller who needs the outcome calls `rollback()`.
+
+**One transaction at a time on a connection.** `conn.transaction()` on a `ReservedConn` that already has an open transaction throws `StateError`. SQL Server would accept the second `BEGIN` and only count it, and the first `ROLLBACK` would then discard both.
+
 ### Savepoints — transaction-managed bookmarks
 
 Within a transaction, partial rollback is done with **savepoints**: named bookmarks the transaction records on a LIFO stack. A savepoint is *not* a transaction — it has no independent commit. There are two wire operations — creating a mark (`SAVE TRANSACTION <name>`) and rolling back to one (`ROLLBACK TRANSACTION <name>`) — plus one **application-layer** operation, **release**: dropping a mark from the stack while keeping its work, so a later rollback goes further back. SQL Server has no `RELEASE SAVEPOINT` verb (unlike Postgres / SQLite), so release is purely stack bookkeeping — no round-trip. The **transaction owns the stack**, so it can orchestrate rollbacks and releases even when the caller doesn't hold a savepoint handle.
@@ -205,6 +223,7 @@ sql.unsafe(text: string, params?: Record<string, unknown> | unknown[]): Query<T>
 
 - Returns the same `Query<T>` shape, so terminals (`.all()`, `.iterate()`, `for await`, etc.) work identically.
 - Parameterises `params` exactly like the tagged-template path — values bind on the wire; only the text is raw.
+- Checks each parameter name before anything is sent, because a name goes into the declaration text and is not a bound value. A name is a string of 1 to 127 characters, of the characters that SQL Server allows in an identifier. Any other name throws `TypeError`.
 - Is available on every scope (the pool-bound `sql`, a `ReservedConn`, a `Transaction`) — it is a method on the same callable, not a top-level one.
 
 The name is the warning. `sql.unsafe(...)` stands out in source review and `grep -r "sql\.unsafe"` finds every escape-hatch use in a codebase in one pass — a property the design relies on, and which is what motivates `unsafe` being a separate method rather than an option on the base callable.

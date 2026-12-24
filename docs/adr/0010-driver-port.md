@@ -29,6 +29,7 @@ interface Driver {
 
 interface Connection extends TypedEventEmitter<ConnectionEvents> {
   readonly id: string                                       // library-assigned correlation id
+  readonly inTransaction: boolean                           // the server has an open transaction on this connection
   execute(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent>
   beginTransaction(opts?: TxOptions): Promise<void>
   commit(): Promise<void>
@@ -62,7 +63,7 @@ type ResultEvent =
   | { kind: 'returnValue'; value: number }
   | { kind: 'info'; number: number; state: number; class: number; message: string; serverName?: string; procName?: string; lineNumber?: number }
   | { kind: 'print'; message: string }
-  | { kind: 'envChange'; type: EnvChangeType; oldValue: string; newValue: string }
+  | { kind: 'envChange'; type: EnvChangeType; oldValue?: string; newValue: string }
   | { kind: 'done' }
 ```
 
@@ -75,6 +76,21 @@ The event list is deliberately tight — one entry:
 The pool adapter is the documented consumer of `'close'`. A tarn-style adapter does `connection.once('close', evictAndReplace)` on each connection it manages, so a remote-initiated or error-driven close prunes the dead entry from the idle set immediately rather than letting it sit there until the next acquire detects it. Validate-on-acquire (the pool's own ping-and-check) remains as a backstop for races between proactive close detection and the connection being acquired again. Other per-instance subscribers (a custom diagnostic, a single-shot waiter) are possible, but the pool is the consumer the event exists for.
 
 Everything else — per-request info/print/envChange, auth events, keepalive traffic — lives in `ResultEvent` (for per-request data) or `diagnostics_channel` (for observability). Connection-scoped fatal errors are not exposed as a separate `'error'` event; they surface as `close` with `reason: 'error'` and a populated `error` payload. No `'error'` event means no node `EventEmitter` no-listener-crash hazard: pooled idle connections cannot take the process down by emitting unhandled `'error'`.
+
+### Rules for `execute()`
+
+- **It is lazy.** Nothing is sent until the first `next()`. The adapter attaches its listeners before it dispatches the request, because a native driver can report a failure synchronously, inside the dispatch call.
+- **It always settles.** Every way that a native request can end (completion, error, cancel, timeout, loss of the connection) ends the iterator. On a connection that is already closed it rejects at once with `ConnectionError`.
+- **It ends only when the wire is free.** After an abort or an early `return()`, the adapter cancels the native request and waits for the native driver to confirm the end. When `execute()` has ended, the connection can take the next request.
+- **Only `metadata` starts a rowset.** `rowsetEnd` after a statement without columns carries a row count and no rowset.
+- **Flow control follows the consumer.** The adapter pauses the native request when the consumer falls behind, and resumes it when the consumer asks for more. It calls the native pause and resume only in the states in which the native driver accepts them, and never for a request that has ended. A pause that the adapter made is always released by consumer demand or by the end of the request.
+- **No default of the native driver applies silently.** The adapter turns off the native request timeout. Deadlines come only from the kernel ([ADR-0013](0013-cancellation-and-timeouts.md)).
+
+### `inTransaction` reports what the server says
+
+`Connection.inTransaction` is true while the server has an open transaction on the connection. The kernel uses it to find a transaction that the server has ended, and to decide whether a connection is safe to reuse ([ADR-0006](0006-queryable-api.md)). It must be correct when an operation settles.
+
+`tedious` receives a notice from the server for each begin, commit and rollback, and reads the property from there. A native driver without that notice, such as `msnodesqlv8`, must find out itself, for example with `SELECT @@TRANCOUNT` after an error in a transaction.
 
 ### Port surface is sized to the real drivers
 
@@ -89,6 +105,8 @@ An adapter supports one major version of its native driver: the latest one. Its 
 - **No compatibility code for older native versions.** When the native driver fixes a defect that an adapter worked around, the adapter raises its minimum and removes the workaround. The regression test stays.
 - **The Node floor follows the drivers** ([ADR-0003](0003-runtime-targets.md)).
 - **An adapter checks at `open()` for a native feature it relies on**, if npm cannot guarantee that the installed version has it. A missing feature rejects `open()` with a `ConnectionError` that names the version needed.
+
+The minimum is a release that has been tested, so a consumer who meets a defect in an older release upgrades the native driver. The `msnodesqlv8` adapter does not exist yet: `^6.3.1` is its policy, and the range moves to the latest release when the adapter is built.
 
 ### `Connection.reset()` is full restoration
 
@@ -112,7 +130,8 @@ Drivers are responsible for:
 
 - Wire protocol (TDS, ODBC, etc.)
 - Native auth translation from the core `Credential` shape to driver-native packets.
-- Native error mapping to the core `Errors` taxonomy. Drivers throw `MssqlError`-family errors, not driver-native errors.
+- Native error mapping to the core `Errors` taxonomy. Drivers throw `MssqlError`-family errors, not driver-native errors. The exception is a wrong argument, such as a value that has no SQL type: that is a `TypeError` ([ADR-0017](0017-error-taxonomy.md)).
+- Rejecting configuration that they cannot honour. A `Transport` field that the adapter does not support rejects `open()` with `TypeError`. It is never ignored, because an ignored security option gives a weaker connection than the caller asked for.
 - Type registry entries for their protocol — SQL2025 JSON/Vector land as `types.Json`/`types.Vector` in whichever driver supports them first.
 - **Surfacing decoded values without pre-emptive precision loss.** Precision-sensitive values — `decimal` / `numeric` / `money`, large integers — are surfaced in a lossless form (e.g. as strings), short-circuiting any narrowing the native driver does by default, so the type system's decode layer ([ADR-0019](0019-sql-type-system.md)) decides the final JS type (the default `number` parse, or a consumer's custom decode that keeps full fidelity). Complex types core parses itself — spatial `geometry` / `geography` — are surfaced as their raw wire bytes for core's dependency-free parser rather than pre-decoded.
 - Honouring kernel-supplied behavioural configuration: connection-scoped options (e.g. `defaultIsolationLevel` — see [ADR-0006](0006-queryable-api.md)) flow through `DriverOptions` on `open()`; per-call overrides (e.g. `isolationLevel` for one transaction) flow through the relevant method's options bag (`TxOptions.isolationLevel` on `beginTransaction()`). Drivers apply each via whatever native mechanism they prefer — ODBC connection attribute, T-SQL SET batch, login parameter, etc. The contract is that drivers honour the inputs; the wire-level encoding is theirs to optimise.

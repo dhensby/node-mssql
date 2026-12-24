@@ -208,6 +208,10 @@ diagnostics_channel.channel('mssql:query').subscribe(msg => console.log(msg))
 
 A `scripts/trace.mjs` helper in the repo wraps the same idea with flags for filtering channels by name — convenience for contributors, not a published API.
 
+### A subscriber cannot change the outcome of an operation
+
+Node calls the subscribers of a channel synchronously. If one throws, `diagnostics_channel` catches it and raises it later as an uncaught exception, so the library's own flow continues. The library's own events (`Client` `close`, `Connection` `close`) are different: `EventEmitter` passes an exception on to the code that emits. The library therefore finishes its state change and its teardown when a listener throws, and only then passes the exception on. A listener that throws never leaves a pool open or a connection out of the pool.
+
 ## Consequences
 
 - Zero observability dependencies in core. Users bring their own OTEL / APM wiring if they want one.

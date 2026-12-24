@@ -72,7 +72,7 @@ const composite = signal !== undefined
   : this.#ownController.signal
 ```
 
-Either side firing aborts the request: an external timeout via `signal`, or an internal `.cancel()`/`.dispose()` via the controller. `AbortSignal.any` (Node 20.3+, our minimum target per [ADR-0003](0003-runtime-targets.md)) is the load-bearing primitive — it lets us compose without managing a listener manually.
+Either side firing aborts the request: an external timeout via `signal`, or an internal `.cancel()`/`.dispose()` via the controller. `AbortSignal.any` (Node 20.3+, below our minimum target per [ADR-0003](0003-runtime-targets.md)) is the load-bearing primitive — it lets us compose without managing a listener manually.
 
 The runner forwards `signal` to `pool.acquire(signal)` and to `connection.execute(req, signal)`. The pool port already specifies signal-driven cancellation ([ADR-0011](0011-pool-port.md)) and the driver port does likewise ([ADR-0010](0010-driver-port.md)). The runner is a passthrough — it does not invent its own cancellation, nor does it own timeouts. It just holds the connection-lifecycle guarantee.
 

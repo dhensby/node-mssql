@@ -55,7 +55,7 @@ export default tseslint.config(
 	},
 	{
 		// Node engines-floor enforcement — SRC ONLY. The shipped code must run on
-		// the lowest supported Node (`engines.node`, currently >=20.3.0), so a
+		// the lowest supported Node (`engines.node`, currently >=22.12.0), so a
 		// runtime built-in newer than the floor is a bug for consumers. Tests run
 		// on the dev / CI Node and aren't bound by the floor, so they're excluded.
 		// `eslint-plugin-n` reads each package's `engines.node` and flags runtime
@@ -65,17 +65,12 @@ export default tseslint.config(
 		// floor, either raise `engines.node`, or polyfill it behind a small module
 		// and tag that polyfill with
 		//   // MODERNIZE(node>=N): <drop this once the floor reaches N>
-		// so a floor bump is a grep away from finding everything to delete (see
-		// src/util/with-resolvers.ts). The grep target is the literal `MODERNIZE`.
+		// so a floor bump is a grep away from finding everything to delete.
+		// The grep target is the literal `MODERNIZE`.
 		files: ['packages/**/src/**/*.ts'],
 		plugins: { n },
 		rules: {
 			'n/no-unsupported-features/node-builtins': 'error',
-			// `Symbol.asyncDispose` / `Symbol.dispose` (Node 20.4) sit one minor
-			// above the floor, but TypeScript downlevels `using` / `await using`
-			// with a runtime shim that defines them when absent — so they're safe
-			// at 20.3. plugin-n doesn't track them today; if a release ever does,
-			// add them to an `ignores: [...]` here (the shim keeps consumers safe).
 			'n/no-unsupported-features/es-builtins': 'error',
 		},
 	},

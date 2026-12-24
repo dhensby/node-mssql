@@ -16,7 +16,7 @@ Thanks for your interest in contributing! `node-mssql` is a Microsoft SQL Server
 
 ## Prerequisites
 
-- **Node.js `>= 20.3.0`** — the supported floor, set in every package's `engines.node` ([ADR-0003](docs/adr/0003-runtime-targets.md)). The lint rules enforce it: anything newer than the floor is flagged (see [MODERNIZE](#runtime-floor--modernize) below). Coverage uses Node's built-in test-coverage flags, which stabilised in **Node 22**, so run coverage on Node 22+. CI exercises the matrix on Node 20.x, 22.x, and 24.x.
+- **Node.js `>= 22.12.0`** — the supported floor, set in every package's `engines.node` ([ADR-0003](docs/adr/0003-runtime-targets.md)). The lint rules enforce it: anything newer than the floor is flagged (see [MODERNIZE](#runtime-floor--modernize) below). CI exercises the matrix on Node 22.x and 24.x.
 - **npm** (the repo uses npm workspaces — no other package manager is configured).
 - **Docker** — only needed to run the driver integration tests against a real SQL Server (see [Testing](#testing)).
 
@@ -104,7 +104,7 @@ Override any of them to point at a different server. The compose file's SA passw
 ### Coverage
 
 ```bash
-npm run test:coverage:workspaces   # Node 22+; thresholds: lines 80, functions 80, branches 70
+npm run test:coverage:workspaces   # thresholds: lines 80, functions 80, branches 70
 ```
 
 Coverage is global per package, not per file. **A driver package's coverage run includes its integration tests**, so it needs a reachable SQL Server (and the `MSSQL_TEST_PASSWORD` env) — the same gate CI's coverage job runs.
@@ -148,7 +148,7 @@ Guidelines:
 - **Base your work on `master`** and open your PR against it.
 - **Keep PRs focused** — a reviewable, coherent change is easier to land than a sprawling one.
 - **Manage your branch however you like.** Rebase, amend, fixup commits, or follow-up commits in response to review are all fine — it's your branch; just get it to a state you're happy to have merged, with each commit following the [commit conventions](#commit-conventions) above.
-- **CI must be green:** build, unit + integration tests, and coverage on Node 20/22/24, plus lint and commitlint.
+- **CI must be green:** build, unit + integration tests, and coverage on Node 22/24, plus lint and commitlint.
 
 ## Architecture & conventions
 
@@ -171,7 +171,7 @@ Lifecycle objects use the shared `createStateMachine` / `onceAsync` primitives (
 The code targets the `engines.node` floor; `eslint-plugin-n` flags any runtime built-in newer than it (src only — tests run on the dev/CI Node). When you must reach for a newer API, either raise the floor or polyfill it and tag the polyfill so a floor bump is one grep away from everything to revisit:
 
 ```ts
-// MODERNIZE(node>=22): delete this module and call the native Promise.withResolvers()
+// MODERNIZE(node>=24): delete this module and call the native <API>
 ```
 
 ### Tests

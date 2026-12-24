@@ -57,10 +57,9 @@ jobs:
       - codelint
     strategy:
       matrix:
-        # Matches the v13 engines field (>=20.3.0) — Node 18 is intentionally
-        # excluded because the v13 rewrite targets the AbortSignal.any / native
-        # diagnostics_channel.tracingChannel surface that only stabilised in 20.3+.
-        node: [20.x, 22.x, 24.x]
+        # Matches the v13 engines field (>=22.12.0). The first-party drivers
+        # need Node 22, so older versions cannot install (ADR-0003).
+        node: [22.x, 24.x]
     steps:
       - name: Checkout code
         uses: actions/checkout@v6

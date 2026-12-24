@@ -82,6 +82,14 @@ The mandatory surface above is the superset of what `tedious` and `msnodesqlv8` 
 
 If and when a driver lands that genuinely cannot honour part of this surface (e.g. a read-replica-only driver that has no business implementing `bulkLoad`, or a mock driver that wants to leave `prepare` unimplemented), we add capability interfaces at that point — promoting the relevant methods into `Preparable` / `BulkCapable` / etc. and narrowing `Connection` to the bedrock. That is additive and non-breaking for drivers that already implement everything: their `Connection` just becomes `Connection & Preparable & BulkCapable & ...`. The deferral is cheap because the refactor does not require changing how drivers are written; it requires moving type declarations.
 
+### Only the latest major of each native driver is supported
+
+An adapter supports one major version of its native driver: the latest one. Its `peerDependencies` range starts at a specific tested release (`tedious` `^20.6.0`, `msnodesqlv8` `^6.3.1`), not at the first release of the major. When the native driver publishes a new major, the adapter moves to it in a major release of its own and drops the old one.
+
+- **No compatibility code for older native versions.** When the native driver fixes a defect that an adapter worked around, the adapter raises its minimum and removes the workaround. The regression test stays.
+- **The Node floor follows the drivers** ([ADR-0003](0003-runtime-targets.md)).
+- **An adapter checks at `open()` for a native feature it relies on**, if npm cannot guarantee that the installed version has it. A missing feature rejects `open()` with a `ConnectionError` that names the version needed.
+
 ### `Connection.reset()` is full restoration
 
 `Connection.reset()`'s contract is: **return the connection to its initial-acquired state, including the database context.** Not "do whatever the protocol's reset primitive does and accept what it doesn't cover."
@@ -149,6 +157,8 @@ Drivers are **not** responsible for:
 **Capability interfaces shipped in v13.0** (`Connection` as bedrock + `Preparable` / `BulkCapable` / `Savepointable` / `TvpCapable` mixins, with a runtime `capabilities` set and type guards). Considered and drafted. Deferred because every driver that exists at v13.0 release implements the full surface; the abstraction costs more to build and document than it saves today. The shape is documented above so that promoting methods into capability interfaces is an additive refactor when the first asymmetric driver arrives.
 
 **Minimal mandatory `Connection` with everything else hidden behind `transport.native`.** Considered as the opposite extreme. Rejected because TVP, bulk, and prepare are supported by both first-party drivers and are widely used — pushing them through a driver-specific escape hatch would make driver-agnostic application code nearly impossible to write. `transport.native` exists, but only for genuinely single-driver knobs.
+
+**Support several majors of a native driver.** v12 does this. Rejected because each major has its own event order, error shapes and cancel behaviour, so the adapter collects version checks and the test matrix multiplies. Users who need an older driver can stay on v12.
 
 **Drivers own their own error classes.** Rejected — `instanceof` across the driver boundary is load-bearing for user code (`if (e instanceof ConnectionError) retry()`). Drivers translating to core's error classes gives users a single taxonomy to reason about regardless of which driver they chose.
 

@@ -8,18 +8,18 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./errors": {
       "types": "./dist/errors/index.d.ts",
-      "import": "./dist/errors/index.js"
+      "default": "./dist/errors/index.js"
     }
   },
   "files": [
     "dist"
   ],
   "engines": {
-    "node": ">=20.3.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsc -b",

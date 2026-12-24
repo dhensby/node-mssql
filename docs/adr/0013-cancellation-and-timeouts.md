@@ -11,7 +11,7 @@ v12 has two ways to stop an in-flight request:
 - `request.cancel()` on a tedious request (driver-level).
 - `connectionTimeout` / `requestTimeout` configured at pool or request level.
 
-Composing these is error-prone — issue #1529 tracks "per-request timeout" specifically because no clean mechanism exists. Meanwhile, the rest of the Node ecosystem has converged on `AbortSignal` for cancellation, `AbortSignal.timeout(ms)` for deadlines, and `AbortSignal.any([...])` for composition (Node 20.3+, part of our runtime target — [ADR-0003](0003-runtime-targets.md)).
+Composing these is error-prone — issue #1529 tracks "per-request timeout" specifically because no clean mechanism exists. Meanwhile, the rest of the Node ecosystem has converged on `AbortSignal` for cancellation, `AbortSignal.timeout(ms)` for deadlines, and `AbortSignal.any([...])` for composition (Node 20.3+, below our Node floor — [ADR-0003](0003-runtime-targets.md)).
 
 The v13 design uses `AbortSignal` exclusively. No bespoke `.cancel()`, no `.timeout()` sugar, no abstracting `AbortSignal` away. Users already know the primitive; we just honour it.
 
@@ -141,7 +141,7 @@ A signal supplied at scope creation acts as a **scope-level enforcement point** 
 
 ## References
 
-- [ADR-0003: Runtime targets](0003-runtime-targets.md) — `AbortSignal.any()` requires Node 20.3+.
+- [ADR-0003: Runtime targets](0003-runtime-targets.md) — the Node floor, which includes `AbortSignal.any()`.
 - [ADR-0006: Unified queryable API](0006-queryable-api.md) — `.signal()` chain position.
 - [ADR-0010: Driver port](0010-driver-port.md) — `execute(req, signal)` on `Connection`.
 - [ADR-0011: Pool port](0011-pool-port.md) — `acquire(signal)` on `Pool`.

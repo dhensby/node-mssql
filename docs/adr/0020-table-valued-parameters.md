@@ -1,7 +1,7 @@
 # ADR-0020: Table-valued parameters (TVPs)
 
-- **Status:** Draft
-- **Date:** 2026-05-03
+- **Status:** Draft (post-v13.0)
+- **Date:** 2026-05-03 (revised 2026-12-24)
 - **Deciders:** @dhensby
 
 ## Context
@@ -13,7 +13,7 @@ T-SQL Table-Valued Parameters allow passing a set of rows to a stored procedure 
 v13 needs a TVP API that:
 
 - Sits on top of the v13 type system ([ADR-0019](0019-sql-type-system.md)) — TVPs are a kind of `SqlType`, not a separate parameter surface.
-- Integrates with the procedure builder ([ADR-0009](0009-stored-procedures-and-prepared-statements.md)) using the existing `.input()` form.
+- Integrates with the procedure builder ([ADR-0009](0009-stored-procedures-and-prepared-statements.md)) using the existing `.input()` / `.bind()` form.
 - Provides type-level inference of the row shape so the call site is typed without restating column types.
 - Translates through the driver port ([ADR-0010](0010-driver-port.md)) — both tedious and msnodesqlv8 support TVPs natively.
 
@@ -21,76 +21,88 @@ v13 needs a TVP API that:
 
 ### Type declaration
 
-A TVP type is declared via `sql.tableType()`:
+A TVP type is a tag on the `types` namespace, `types.TableType()`:
 
 ```ts
-const usersType = sql.tableType('app.UsersType', {
-  id: sql.Int,
-  name: sql.NVarChar(50),
-  active: sql.Bit,
+const usersType = types.TableType('app.UsersType', {
+  id: types.Int(),
+  name: types.NVarChar(50),
+  active: types.Bit(),
 })
 ```
 
-- First argument: the T-SQL type name as it exists in the database (schema-qualified if needed). The library does not auto-create the type; this is a wire-binding name.
+- First argument: the T-SQL type name as it exists in the database (schema-qualified if needed). The library does not auto-create the type; this is a wire-binding name. Each part of the name is checked when the tag is called ([ADR-0019](0019-sql-type-system.md)), because the name becomes part of the parameter declaration: one or two parts, each a plain or a `[bracketed]` identifier. Anything else throws `TypeError`.
 - Second argument: a column-name → `SqlType` map matching the T-SQL `TYPE AS TABLE` definition.
 - Result: a `SqlType<Row[]>` where `Row` is type-inferred from the column map (`{ id: number; name: string; active: boolean }`).
 
+Every column needs its full type. There is no default length, as for every tag in ADR-0019.
+
 The `SqlType<Row[]>` brand composes with the type system from ADR-0019 — TVPs are not a separate parameter API surface, just a parameterised type.
 
-### Binding to procedures
+### Binding
 
-A TVP parameter binds via the standard `.input()` form:
+A TVP binds like any other typed parameter. For a procedure or a prepared statement, `.input()` declares the type and `.bind()` supplies the rows ([ADR-0009](0009-stored-procedures-and-prepared-statements.md)). There is no form of `.input()` that takes a value:
 
 ```ts
 await sql.procedure('sp_bulk_users')
-  .input('users', usersType, [
-    { id: 1, name: 'Alice', active: true },
-    { id: 2, name: 'Bob',   active: false },
-  ])
+  .input('users', usersType)
+  .bind({
+    users: [
+      { id: 1, name: 'Alice', active: true },
+      { id: 2, name: 'Bob',   active: false },
+    ],
+  })
 ```
 
-The TypeScript signature of `.input()` derives the value type from the `SqlType<T>` brand, so the row array is typed end-to-end without restating column types at the call site.
+`.bind()` gets the value type from the `SqlType<T>` brand, so the row array is typed end-to-end without restating column types at the call site.
+
+A TVP also works in a plain parameterised query. T-SQL accepts a table type as a parameter of `sp_executesql`, which is how a tagged template runs. The value carries its type with `types.typed()`:
+
+```ts
+await sql`insert into users select * from ${types.typed(usersType, rows)}`
+```
+
+The same wrapper works in the parameter bag of `sql.unsafe()`. The table type must exist in the database in every case.
 
 ### Row source
 
-The row source is `Iterable<Row>` or `AsyncIterable<Row>`. Arrays satisfy `Iterable`. For larger TVPs sourced from a generator or another database query, async iterables work directly:
+The row source is an `Iterable<Row>`. Arrays satisfy `Iterable`, and so do generators:
 
 ```ts
-async function* generateRows() {
+function* generateRows() {
   for (let i = 0; i < 10_000; i++) yield { id: i, name: `user-${i}`, active: true }
 }
 
 await sql.procedure('sp_bulk_users')
-  .input('users', usersType, generateRows())
+  .input('users', usersType)
+  .bind({ users: generateRows() })
 ```
 
-**Open question:** TDS encodes a TVP into the request stream up-front without a length prefix, but rows are sent in sequence. Whether streaming an `AsyncIterable` is materially more memory-efficient than buffering depends on the driver's encode pipeline; needs validation against tedious / msnodesqlv8 implementations before the iterable form's value is settled.
-
-### Out-of-scope: TVPs outside procedures
-
-T-SQL TVPs only attach to stored-procedure parameters. The library does not accept TVPs in tagged-template `` sql`...` `` or `sql.unsafe()` — those surfaces have no typed parameter declaration with direction information, and the T-SQL semantics do not support ad-hoc TVPs anyway. Users wanting table-shaped data through raw SQL fall back to `OPENJSON` / `STRING_SPLIT` patterns inside `sql.unsafe()`.
-
-Whether `sql.prepare()` accepts TVPs is the same question — a prepared statement is just a parameterised reusable plan, and T-SQL allows TVPs as parameters of prepared statements via `sp_executesql` with table types. Tentative answer: yes, prepared statements accept TVPs via the same `.input(name, tableType, rows)` form. Validation needed.
+The adapter reads the whole source into an array before it sends anything, because tedious accepts only an array of rows. `AsyncIterable` is therefore not accepted: it would look like streaming and would not be. A caller with a large asynchronous source uses bulk load ([ADR-0021](0021-bulk-insert.md)), which does stream. If the native drivers accept a stream later, `AsyncIterable` can be added without breaking anything.
 
 ### Driver-port encoding
 
 Drivers MUST encode TVPs to their wire format:
 
-- `tedious` translates the column map and row source to its native `TYPES.TVP` binding using `tedious.Table`.
+- `tedious` translates the column map and row source to its native `TYPES.TVP` value (columns plus an array of rows).
 - `msnodesqlv8` translates to ODBC TVP binding (`SQL_SS_TYPE_TABLE`).
 
-The driver translates at the encoding boundary; the kernel passes the `SqlType<Row[]>` and row source through unchanged. If a row violates a column's `SqlType` (length overflow, type mismatch, missing required column), the driver throws `QueryError` at encode time — never silent truncation.
+The driver translates at the encoding boundary; the kernel passes the `SqlType<Row[]>` and the rows through unchanged.
 
-### Capability interface deferral
+Rows are checked before anything is sent, and before a connection is acquired. A row with a value that its column type cannot hold, or with an unknown column, rejects with a `TypeError` that names the parameter, the row index and the column. Nothing is truncated without an error.
 
-v13.0 ships TVP support as a hard requirement of the driver port — both first-party drivers honour it. If a future driver arrives that genuinely cannot support TVPs, `TvpCapable` (per [ADR-0010](0010-driver-port.md)) becomes the additive extension point.
+An empty array sends a table with no rows. `null` and `undefined` send the default of a table-valued parameter, which is also an empty table: T-SQL has no `NULL` table.
+
+### Release
+
+TVPs are not part of v13.0 ([ADR-0001](0001-scope-and-goals.md)). When they ship, they are a required part of the driver port, because tedious and msnodesqlv8 both support them. If a driver arrives that cannot support them, `TvpCapable` ([ADR-0010](0010-driver-port.md)) is the extension point.
 
 ## Consequences
 
 - TVPs are a first-class parameterised `SqlType`, not a separate API surface.
 - The procedure builder's `.input()` form handles TVPs without new method signatures.
 - Row-type inference flows from the column map to the call site without restating types.
-- `Iterable` / `AsyncIterable` row sources allow streaming-friendly construction.
+- Row sources are iterables that are read into memory. Large asynchronous sources belong to bulk load.
 - Driver-port responsibility is clear: encode the TVP, throw on mismatch, no silent data loss.
 
 ## Alternatives considered
@@ -99,18 +111,14 @@ v13.0 ships TVP support as a hard requirement of the driver port — both first-
 
 **Imperative `Table` builder (v12 pattern: `.columns.add(...)`, `.rows.add(...)`).** Rejected — fights the type system. Declarative column maps with type-inferred row shapes are how every modern parameterised-data API in TypeScript expresses this; the imperative form gives up the typing for no benefit.
 
-**Allow TVPs in tagged-template / `sql.unsafe()`.** Rejected — T-SQL doesn't support ad-hoc TVPs (the table type must be declared at database level), and the tagged-template / unsafe parameter surfaces have no direction-aware declaration. Users wanting table-shaped data through raw SQL use `OPENJSON` patterns.
+**Procedures only, no TVPs in tagged templates or `sql.unsafe()`.** This was the first version of this ADR, on the grounds that T-SQL does not support it. That was wrong: `sp_executesql` accepts a parameter of a table type. `types.typed()` already carries an explicit type into those places, so no new API is needed.
 
 **Auto-create the T-SQL `TYPE AS TABLE` from the JS declaration.** Rejected — privilege requirements (DDL access), idempotency, and migration interaction make this a cross-cutting concern that doesn't belong in a connection library. Users declare the type at the schema level using their normal migration tooling and reference it by name.
 
 ## Open questions
 
-- `AsyncIterable` row source value vs always materialising — needs validation against driver encode pipelines.
-- `sql.prepare()` integration — does prepared-statement binding accept TVPs uniformly, or are there protocol-level constraints?
-- Type name validation — should the library validate the T-SQL type name format (schema-qualification rules, identifier escaping), or pass through and let the server reject?
-- Row validation timing — pre-encode (eager check, errors at bind) vs during-encode (errors mid-send, request fails partway). Probably pre-encode for predictability.
-- Empty TVP handling — `[]` vs `null`; both are valid in T-SQL but mean different things. Default behaviour should match T-SQL's distinction.
-- Output TVPs — T-SQL doesn't allow `OUTPUT` direction on TVP parameters, but this should be explicit in the typing so attempting `.output('users', usersType)` is a compile error.
+- `sql.prepare()` — a prepared statement should accept a TVP in the same way, but this has not been tested on either native driver.
+- Output TVPs — T-SQL does not allow `OUTPUT` on a table-valued parameter, so `.output('users', usersType)` must be a compile error and a `TypeError` at runtime.
 
 ## References
 

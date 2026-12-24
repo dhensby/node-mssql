@@ -1,7 +1,7 @@
 # ADR-0021: Bulk insert / bulk load
 
-- **Status:** Draft
-- **Date:** 2026-05-03
+- **Status:** Draft (post-v13.0)
+- **Date:** 2026-05-03 (revised 2026-12-24)
 - **Deciders:** @dhensby
 
 ## Context
@@ -27,9 +27,9 @@ Bulk load uses a dedicated builder accessed via `sql.bulkLoad()`:
 ```ts
 await sql.bulkLoad('app.users')
   .columns({
-    id: sql.Int,
-    name: sql.NVarChar(50),
-    active: sql.Bit,
+    id: types.Int(),
+    name: types.NVarChar(50),
+    active: types.Bit(),
   })
   .options({ keepNulls: true, batchSize: 1000 })
   .load(rowSource)          // terminal — Promise<BulkResult>
@@ -38,9 +38,22 @@ await sql.bulkLoad('app.users')
 - `sql.bulkLoad(table)` — target table name, schema-qualified if needed.
 - `.columns(map)` — column name → `SqlType` map. The TypeScript brand on each `SqlType` types the row shape so the row source is checked at the call site.
 - `.options(opts)` — bulk-specific options (see below). Optional.
+- `.signal(s)` — cancels the load ([ADR-0013](0013-cancellation-and-timeouts.md)). `defaultTimeout` does not apply, because a load is a streaming operation. Optional.
 - `.load(rowSource)` — terminal that kicks off the bulk insert. Returns `Promise<BulkResult>`.
 
 The builder is **immutable-fluent** ([ADR-0009](0009-stored-procedures-and-prepared-statements.md) precedent): each call returns a new builder. The intermediate object is not directly awaitable — `.load()` is the explicit terminal so the row-source argument is unambiguous and the call site reads as the deliberate kick-off it represents.
+
+### Names are checked before a connection is acquired
+
+The table name and the column names become part of the `INSERT BULK` statement, so the builder checks them and quotes them.
+
+- The table name has one to three parts, each a plain or a `[bracketed]` identifier. A `]` inside brackets is written as `]]`. Temporary tables (`#name`) are allowed.
+- An empty name, an empty column name, and a table variable (`@name`) throw `TypeError`. Bulk load cannot write to a table variable.
+- The column map must have at least one column. Each type is already checked by its tag ([ADR-0019](0019-sql-type-system.md)).
+
+### Column types
+
+A bulk column is declared with the type on the wire, which is not always the type of the target column. The adapter sends `xml` as `nvarchar(max)`, and sends spatial types and CLR types as `varbinary(max)`; the server converts them. A kind that the native driver cannot load is rejected with `TypeError` before a connection is acquired.
 
 ### Row source — streaming-first
 
@@ -52,11 +65,11 @@ async function* fromCsv() {
 }
 
 await sql.bulkLoad('app.users')
-  .columns({ id: sql.Int, name: sql.NVarChar(50), active: sql.Bit })
+  .columns({ id: types.Int(), name: types.NVarChar(50), active: types.Bit() })
   .load(fromCsv())
 ```
 
-Unlike TVPs (where the row count is needed up-front for the TDS TVP token, so `AsyncIterable` value is in question), TDS bulk-insert is a streaming wire format — rows go on the wire in batches without a total count requirement. `AsyncIterable` is genuinely streaming end to end here.
+TVPs take only a synchronous iterable, because tedious accepts only an array of rows for them ([ADR-0020](0020-table-valued-parameters.md)). Bulk load has no such limit. TDS bulk-insert is a streaming wire format — rows go on the wire in batches without a total count requirement. `AsyncIterable` is genuinely streaming end to end here. The load reads the source only as fast as the connection accepts rows.
 
 ### `BulkOptions` surface
 
@@ -67,14 +80,16 @@ interface BulkOptions {
   keepNulls?: boolean             // KEEP_NULLS — preserve NULLs vs apply column defaults
   keepIdentity?: boolean          // KEEP_IDENTITY — load explicit identity values
   tableLock?: boolean             // TABLOCK — bulk-update lock for duration of load
-  checkConstraints?: boolean      // CHECK_CONSTRAINTS — apply constraints (default off for bulk)
-  fireTriggers?: boolean          // FIRE_TRIGGERS — fire INSERT triggers (default off for bulk)
+  checkConstraints?: boolean      // CHECK_CONSTRAINTS — apply constraints (default: true)
+  fireTriggers?: boolean          // FIRE_TRIGGERS — fire INSERT triggers (default: true)
   onProgress?: (progress: BulkProgress) => void  // per confirmed batch — see Progress below
   native?: unknown                // driver-specific escape hatch
 }
 ```
 
-Names match the T-SQL / SqlBulkCopy convention (camelCase'd): a user familiar with the SQL Server bulk-load surface recognises them. Defaults match SQL Server's bulk-load defaults (constraints / triggers off, no batching).
+Names match the T-SQL / SqlBulkCopy convention (camelCase'd): a user familiar with the SQL Server bulk-load surface recognises them. There is no batching by default.
+
+**Constraints and triggers are on by default, and `false` turns them off.** SQL Server's own bulk default is off. With that default, a load can put rows into a table that break its foreign keys and `CHECK` constraints, the server marks the constraints as not trusted, and nothing tells the caller. In this library a load is an insert that is faster, so it keeps the rules of the table unless the caller says otherwise. The cost is speed: a caller who loads data that is already clean sets both to `false`. This is a difference from v12 and from `SqlBulkCopy`, and the migration guide must say so.
 
 ### `BulkResult`
 
@@ -97,7 +112,10 @@ Consequences for the API:
 - **At most one error per load.** The server halts at the first failure, so there is no error set to accumulate or stream — no memory concern, and no per-request event surface needed.
 - **Batching bounds the blast radius.** With `batchSize`, one `INSERT BULK` statement runs per batch: committed batches persist (the committed prefix — the same semantics as SqlBulkCopy's `BatchSize` and bcp's `-b`), the failing batch rolls back, the load halts. Unlike SqlBulkCopy — which does not report how much was committed — `BulkError.rowsLoaded` states it.
 - **All-or-nothing is composition, not a flag.** `await using tx = await sql.transaction(); await tx.bulkLoad(...).load(rows)` makes the whole load one transaction regardless of batching. No `rollbackOnError` option — SqlBulkCopy's equivalent (`UseInternalTransaction`) is incompatible with an external transaction, a wart composition avoids.
-- `AbortSignal` ([ADR-0013](0013-cancellation-and-timeouts.md)) cancels the load mid-stream; committed batches persist per the same rules.
+- **A row source that throws stops the load.** `.load()` rejects with a `BulkError` whose `cause` is what the source threw. The current batch rolls back. The same applies to a row that cannot be encoded, and to an `onProgress` that throws.
+- **One settlement, one release.** Whatever fails first ends the load. The row source's iterator is closed with `return()`, the native load is cancelled, and the connection is released once, after the native driver has confirmed the end.
+- `AbortSignal` ([ADR-0013](0013-cancellation-and-timeouts.md)) cancels the load mid-stream, and `.load()` rejects with `AbortError` or `TimeoutError`; committed batches persist per the same rules.
+- `BulkError` is added to the class tree of ADR-0017 when this ADR is accepted.
 
 ### Progress — first-class, not diagnostics
 

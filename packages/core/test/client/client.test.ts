@@ -7,6 +7,7 @@ import {
 	ConnectionError,
 	createClient,
 	type ExecuteRequest,
+	type IsolationLevel,
 } from '../../src/index.js';
 import { type FakeConnection, baseConfig, fakeConnection, fakeDriver } from '../support/fakes.js';
 
@@ -31,6 +32,13 @@ describe('Client — construction', () => {
 		const client = createClient({ driver, ...baseConfig });
 		assert.equal(client.state, 'pending');
 		assert.equal(driver.open.mock.callCount(), 0, 'driver.open() should not be called at construction');
+	});
+
+	test('an unknown defaultIsolationLevel throws at construction', () => {
+		assert.throws(
+			() => createClient({ driver: fakeDriver(), ...baseConfig, defaultIsolationLevel: 'Serializable' as IsolationLevel }),
+			TypeError,
+		);
 	});
 
 	test('exposes a `sql` tagged-template callable from construction', () => {

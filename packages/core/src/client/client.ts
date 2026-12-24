@@ -34,7 +34,7 @@
 
 import { EventEmitter } from 'node:events';
 import { clientStateChangeChannel } from '../diagnostics/index.js';
-import type { ExecuteRequest, ResultEvent } from '../driver/index.js';
+import { assertIsolationLevel, type ExecuteRequest, type ResultEvent } from '../driver/index.js';
 import {
 	ClientClosedError,
 	ClientNotConnectedError,
@@ -147,6 +147,7 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 
 	constructor(config: ClientConfig) {
 		super();
+		if (config.defaultIsolationLevel !== undefined) assertIsolationLevel(config.defaultIsolationLevel);
 		const factory: PoolFactory = config.pool ?? singleConnection();
 		this.#pool = factory({
 			driver: config.driver,

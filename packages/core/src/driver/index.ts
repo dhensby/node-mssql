@@ -25,3 +25,4 @@ export type {
 	BulkOptions,
 	BulkResult,
 } from './requests.js';
+export { assertIsolationLevel, assertParameterName } from './validate.js';

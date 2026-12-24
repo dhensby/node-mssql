@@ -24,7 +24,7 @@
  * `Savepoint` scopes) by binding to the appropriate `RequestRunner`.
  */
 
-import type { ExecuteRequest, ParamBinding, ResultEvent } from '../driver/index.js';
+import { assertParameterName, type ExecuteRequest, type ParamBinding, type ResultEvent } from '../driver/index.js';
 import { Query } from '../query/index.js';
 import type { RequestRunner } from '../query/index.js';
 
@@ -32,7 +32,8 @@ import type { RequestRunner } from '../query/index.js';
  * Parameter input shapes accepted by {@link SqlTag.unsafe}.
  *
  * - `Record<string, unknown>` binds by name — the keys become parameter
- *   names verbatim. The text refers to them as `@<name>`.
+ *   names verbatim. The text refers to them as `@<name>`. A key that is not
+ *   a valid parameter name throws a `TypeError`.
  * - `readonly unknown[]` binds positionally — index `i` becomes `p<i>`,
  *   matching the convention the tagged-template form emits. The text
  *   refers to them as `@p0` / `@p1` / …, so a builder that emits the
@@ -109,8 +110,11 @@ export function makeSqlTag(scopeRunner: RequestRunner, guard?: () => void): SqlT
 					bindings.push({ name: `p${i}`, value: params[i] });
 				}
 			} else {
-				// Named: keys become parameter names verbatim.
+				// Named: keys become parameter names verbatim. They are often
+				// built from user data, and a driver writes them into SQL
+				// text, so each one is checked before the Query exists.
 				for (const [name, value] of Object.entries(params)) {
+					assertParameterName(name);
 					bindings.push({ name, value });
 				}
 			}

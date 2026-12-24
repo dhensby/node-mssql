@@ -186,6 +186,15 @@ describe('sql.unsafe — raw text', () => {
 		]);
 	});
 
+	test('a key that is not a parameter name throws before a Query exists', () => {
+		const { runner, captured } = makeCaptureRunner();
+		const sql = makeSqlTag(runner);
+		for (const key of ['', 'a b', 'a int; --', "a'"]) {
+			assert.throws(() => sql.unsafe('SELECT 1', { [key]: 1 }), TypeError, `${JSON.stringify(key)} should be rejected`);
+		}
+		assert.equal(captured.length, 0, 'nothing should reach the runner');
+	});
+
 	test('object params preserve verbatim values (no kernel coercion)', async () => {
 		const { runner, captured } = makeCaptureRunner();
 		const sql = makeSqlTag(runner);

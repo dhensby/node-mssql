@@ -106,6 +106,14 @@ describe('sql.transaction() — builder shape', () => {
 		}
 	});
 
+	test('.isolationLevel() rejects an unknown level before any acquire', () => {
+		const { sql, pool } = makePool();
+		for (const level of ['Serializable', 'constructor', undefined]) {
+			assert.throws(() => sql.transaction().isolationLevel(level as IsolationLevel), TypeError);
+		}
+		assert.equal(pool.acquire.mock.callCount(), 0, 'no connection should be acquired');
+	});
+
 	test('.signal(s) and .isolationLevel(l) chain (return the same builder)', () => {
 		const { sql } = makePool();
 		const builder = sql.transaction();

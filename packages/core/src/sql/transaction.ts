@@ -40,7 +40,7 @@
  * work; see ADR-0006 "Alternatives considered".)
  */
 
-import type { Connection, IsolationLevel } from '../driver/index.js';
+import { assertIsolationLevel, type Connection, type IsolationLevel } from '../driver/index.js';
 import { StateError } from '../errors/index.js';
 import { savepointName } from '../ids/index.js';
 import type { PooledConnection } from '../pool/index.js';
@@ -376,6 +376,7 @@ function makeBuilder(
 		},
 		isolationLevel(level) {
 			if (started !== undefined) throw new StateError(ISOLATION_AFTER_START);
+			assertIsolationLevel(level);
 			perCallLevel = level;
 			return builder;
 		},

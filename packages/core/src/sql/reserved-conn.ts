@@ -136,6 +136,12 @@ export function makeReservedConn(
 	};
 	const pinned = pinnedConnection(pooled.connection, guard);
 
+	const settle = async (how: () => Promise<void>): Promise<void> => {
+		if (released) return;
+		released = true;
+		await how();
+	};
+
 	const conn = makeSqlTag(pinned.runner, guard) as ReservedConn;
 	conn.transaction = function transaction(): SqlTransactionBuilder {
 		guard();
@@ -143,17 +149,17 @@ export function makeReservedConn(
 		// transaction queries and control ops serialise with bare reserved-
 		// connection queries on the one queue; the transaction's settle does
 		// not release the connection (the ReservedConn owns it).
+		// If a COMMIT or ROLLBACK fails, the connection may still have the
+		// transaction open, so the scope ends and the connection is closed.
 		return makeReservedTransactionBuilder(
 			pooled.connection,
-			pinned.runner,
-			pinned.exclusive,
+			pinned,
+			() => settle(() => pooled.destroy()),
 			defaultIsolationLevel,
 		);
 	};
-	conn.release = async function release(): Promise<void> {
-		if (released) return;
-		released = true;
-		await pooled.release();
+	conn.release = function release(): Promise<void> {
+		return settle(() => pooled.release());
 	};
 	conn[Symbol.asyncDispose] = function dispose(): Promise<void> {
 		return conn.release();
@@ -188,6 +194,12 @@ export interface PinnedConnection {
 	 * one another.
 	 */
 	exclusive<T>(op: () => Promise<T>): Promise<T>
+	/**
+	 * A view of the same queue with one more check, which runs when an
+	 * operation's turn comes. The transaction scope uses it to refuse work
+	 * that was queued before the transaction ended.
+	 */
+	scope(guard: () => void): PinnedConnection
 }
 
 /**
@@ -197,7 +209,7 @@ export interface PinnedConnection {
  * rather than re-implementing it.
  *
  * `guard`, when given, runs when an operation's turn comes and may throw to
- * refuse it.
+ * refuse it. {@link PinnedConnection.scope} adds another.
  */
 export function pinnedConnection(connection: Connection, guard?: () => void): PinnedConnection {
 	let lastSettled: Promise<void> = Promise.resolve();
@@ -213,7 +225,7 @@ export function pinnedConnection(connection: Connection, guard?: () => void): Pi
 		return { prev, done: resolve };
 	};
 
-	return {
+	const view = (check: () => void): PinnedConnection => ({
 		runner: {
 			run(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
 				const { prev, done } = reserve();
@@ -222,7 +234,7 @@ export function pinnedConnection(connection: Connection, guard?: () => void): Pi
 					try {
 						await waitForTurn(prev, signal);
 						ourTurn = true;
-						guard?.();
+						check();
 						yield* connection.execute(req, signal);
 					} finally {
 						// Cancelled while queued: the connection is still busy, so
@@ -237,13 +249,15 @@ export function pinnedConnection(connection: Connection, guard?: () => void): Pi
 			const { prev, done } = reserve();
 			try {
 				await prev;
-				guard?.();
+				check();
 				return await op();
 			} finally {
 				done();
 			}
 		},
-	};
+		scope: (extra) => view(() => { check(); extra(); }),
+	});
+	return view(guard ?? (() => { /* no check */ }));
 }
 
 // Wait for the previous operation, or reject as soon as `signal` aborts.

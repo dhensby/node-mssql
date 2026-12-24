@@ -60,6 +60,9 @@ const DONE: ResultEvent = { kind: 'done' };
 export class FakeConnection extends EventEmitter<ConnectionEvents> implements Connection {
 	readonly id: string;
 
+	/** What the server reports; begin / commit / rollback keep it up to date. */
+	inTransaction = false;
+
 	// Failure injection — armable any time.
 	failBegin?: Error;
 	failCommit?: Error;
@@ -126,15 +129,15 @@ export class FakeConnection extends EventEmitter<ConnectionEvents> implements Co
 
 	beginTransaction = mock.fn(async (_opts?: TxOptions): Promise<void> => {
 		this.#enter('beginTransaction');
-		try { await Promise.resolve(); if (this.failBegin) throw this.failBegin; } finally { this.#exit(); }
+		try { await Promise.resolve(); if (this.failBegin) throw this.failBegin; this.inTransaction = true; } finally { this.#exit(); }
 	});
 	commit = mock.fn(async (): Promise<void> => {
 		this.#enter('commit');
-		try { await Promise.resolve(); if (this.failCommit) throw this.failCommit; } finally { this.#exit(); }
+		try { await Promise.resolve(); if (this.failCommit) throw this.failCommit; this.inTransaction = false; } finally { this.#exit(); }
 	});
 	rollback = mock.fn(async (): Promise<void> => {
 		this.#enter('rollback');
-		try { await Promise.resolve(); if (this.failRollback) throw this.failRollback; } finally { this.#exit(); }
+		try { await Promise.resolve(); if (this.failRollback) throw this.failRollback; this.inTransaction = false; } finally { this.#exit(); }
 	});
 	savepoint = mock.fn(async (_name: string): Promise<void> => {
 		this.#enter('savepoint');
@@ -185,14 +188,16 @@ export const fakeDriver = (opts: FakeDriverOptions = {}) => {
  * time (rejects a second concurrent acquire). `pool.acquire` / `.drain` /
  * `.destroy` and the shared `release` are `mock.fn`s — assert via
  * `pool.acquire.mock.callCount()` / `release.mock.callCount()`. `release`
- * is the same fn the pooled connection's `release` / `destroy` / disposal
- * call; it rides alongside the pool (returned, not on the pool object).
+ * is the fn the pooled connection's `release` / disposal call, and
+ * `destroyConnection` its `destroy`; both ride alongside the pool (returned,
+ * not on the pool object).
  */
 export const fakePool = (conn: Connection) => {
 	let inUse = false;
 	const stats: PoolStats = { size: 1, available: 1, inUse: 0, pending: 0 };
 
 	const release = mock.fn(async (): Promise<void> => { if (inUse) inUse = false; });
+	const destroyConnection = mock.fn(async (): Promise<void> => { inUse = false; await conn.close(); });
 	const acquire = mock.fn(async (signal?: AbortSignal): Promise<PooledConnection> => {
 		signal?.throwIfAborted();
 		if (inUse) throw new Error('fakePool supports one acquire at a time');
@@ -200,7 +205,7 @@ export const fakePool = (conn: Connection) => {
 		const pooled: PooledConnection = {
 			connection: conn,
 			release,
-			destroy: release,
+			destroy: destroyConnection,
 			async [Symbol.asyncDispose]() { await release(); },
 		};
 		return pooled;
@@ -209,7 +214,7 @@ export const fakePool = (conn: Connection) => {
 	const destroy = mock.fn(async (): Promise<void> => { /* */ });
 
 	const pool = { state: 'open' as const, stats, acquire, drain, destroy } satisfies Pool;
-	return { pool, release };
+	return { pool, release, destroyConnection };
 };
 
 // ─── fakeRunner ─────────────────────────────────────────────────────────────

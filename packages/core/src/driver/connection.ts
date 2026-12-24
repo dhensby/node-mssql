@@ -23,6 +23,14 @@ export interface ConnectionEvents {
 
 export interface Connection extends EventEmitter<ConnectionEvents> {
 	readonly id: string
+	/**
+	 * Whether the session has an open transaction, as the server last reported
+	 * it. It must follow changes that no port call asked for: the server rolls
+	 * a transaction back by itself after some errors, and SQL text can contain
+	 * `COMMIT` or `ROLLBACK`. The kernel reads it between requests, so that it
+	 * never sends a transaction's next query in autocommit mode.
+	 */
+	readonly inTransaction: boolean
 	execute(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent>
 	beginTransaction(opts?: TxOptions): Promise<void>
 	commit(): Promise<void>

@@ -31,6 +31,13 @@
  * the whole stack — no per-savepoint ceremony, no cascade of
  * `ROLLBACK TRANSACTION <mark>` round-trips.
  *
+ * SQL Server can end a transaction by itself: after a deadlock, after most
+ * errors under `SET XACT_ABORT ON`, or because the SQL text contains a
+ * `ROLLBACK`. The connection is then in autocommit mode, so a query sent as
+ * part of the transaction would commit at once. The transaction checks
+ * `Connection.inTransaction` before each operation, becomes `aborted`, and
+ * rejects with a `TransactionError` whose `cause` is the server's error.
+ *
  * Isolation level (ADR-0006): per-call `.isolationLevel()` wins; the
  * client default falls through; `'read committed'` is the library
  * default. Savepoints inherit the transaction's level.
@@ -41,12 +48,11 @@
  */
 
 import { assertIsolationLevel, type Connection, type IsolationLevel } from '../driver/index.js';
-import { StateError } from '../errors/index.js';
+import { StateError, TransactionError } from '../errors/index.js';
 import { savepointName } from '../ids/index.js';
 import type { PooledConnection } from '../pool/index.js';
-import type { RequestRunner } from '../query/index.js';
 import { createStateMachine } from '../util/index.js';
-import { pinnedConnection } from './reserved-conn.js';
+import { type PinnedConnection, pinnedConnection } from './reserved-conn.js';
 import { makeSqlTag, type SqlTag } from './tag.js';
 
 const TX_NOT_OPEN = (state: TransactionState): string =>
@@ -54,6 +60,12 @@ const TX_NOT_OPEN = (state: TransactionState): string =>
 
 const TX_SETTLING =
 	'Transaction is settling (commit or rollback in progress). No further queries, savepoints, or lifecycle calls are allowed.';
+
+const TX_ABORTED =
+	'The transaction has ended on the server without commit() or rollback(), so nothing more can run in it. See `cause` for the error that ended it, if there was one.';
+
+const TX_ALREADY_OPEN =
+	'This connection already has an open transaction. SQL Server does not nest transactions; use savepoint() for a partial rollback.';
 
 const SP_SPENT = (state: SavepointState): string =>
 	`Savepoint has been ${state} — it is no longer on the transaction's stack and cannot be rolled back to or released again.`;
@@ -69,16 +81,12 @@ const SIGNAL_AFTER_START =
 const ISOLATION_AFTER_START =
 	'isolationLevel() called on an in-flight or settled transaction builder — set the isolation level before awaiting.';
 
-export type TransactionState = 'open' | 'committed' | 'rolled-back';
-
 /**
- * Runs a wire control op exclusively on the pinned connection — after all
- * prior queued operations settle, blocking subsequent ones (the pinned
- * connection's `exclusive()`). The transaction routes every wire op
- * (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVE` / `ROLLBACK TO`) through it so
- * control ops never overlap a query or one another.
+ * A transaction's lifecycle. `aborted` means that it ended in some other way
+ * than a successful `commit()` or `rollback()`: the server ended it, or the
+ * COMMIT or ROLLBACK itself failed.
  */
-type Exclusive = <T>(op: () => Promise<T>) => Promise<T>;
+export type TransactionState = 'open' | 'committed' | 'rolled-back' | 'aborted';
 
 /**
  * A savepoint handle's lifecycle. `active` once created; `rolled-back`
@@ -145,26 +153,42 @@ export interface SqlTransactionBuilder extends PromiseLike<Transaction> {
 const swallow = (): void => { /* release / settle errors during teardown are unrecoverable */ };
 
 /**
- * Core constructor for a {@link Transaction} over a freshly-begun
- * connection. `release` returns the connection on settle (a pooled
- * release, or a no-op when the connection is owned by a `ReservedConn`).
- * Internal — users get one of these through a builder after BEGIN.
+ * The connection a transaction runs on, with its FIFO queue. Every wire op
+ * (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVE` / `ROLLBACK TO`) goes through
+ * `pinned.exclusive`, so control ops never overlap a query or one another.
  */
-export function makeTransaction(
-	connection: Connection,
-	runner: RequestRunner,
-	exclusive: Exclusive,
-	release: () => Promise<void>,
-): Transaction {
-	// Lifecycle state (ADR-0024 §3): open → committed | rolled-back, both
-	// terminal. Orthogonal to `settle` below — the machine answers "which
+export interface TxConnection {
+	readonly connection: Connection
+	readonly pinned: PinnedConnection
+	/** Give the connection back (a no-op when a `ReservedConn` owns it). */
+	release(): Promise<void>
+	/** Close the connection, because it may still have the transaction open. */
+	discard(): Promise<void>
+}
+
+// End of a transaction's use of its connection. One that still reports an open
+// transaction must not serve anyone else: it holds locks, and their work would
+// run inside that transaction.
+const letGo = ({ connection, release, discard }: TxConnection): Promise<void> =>
+	(connection.inTransaction ? discard() : release()).catch(swallow);
+
+/**
+ * Core constructor for a {@link Transaction} over a freshly-begun
+ * connection. Internal — users get one of these through a builder after
+ * BEGIN.
+ */
+export function makeTransaction(source: TxConnection): Transaction {
+	const { connection, pinned } = source;
+	// Lifecycle state (ADR-0024 §3): open → committed | rolled-back |
+	// aborted, all terminal. Orthogonal to `settle` below — the machine answers "which
 	// terminal gate?" while `settle` answers "is finalisation in flight?".
 	const sm = createStateMachine<TransactionState>({
 		initial: 'open',
 		transitions: {
-			open: ['committed', 'rolled-back'],
+			open: ['committed', 'rolled-back', 'aborted'],
 			committed: [],
 			'rolled-back': [],
+			aborted: [],
 		},
 	});
 	// Held finalisation promise (commit/rollback). Set synchronously by the
@@ -182,6 +206,7 @@ export function makeTransaction(
 	// commit/rollback starting and `state` flipping once its wire op lands —
 	// so a query can't slip onto the connection after a COMMIT was issued.
 	const assertOpen = (): void => {
+		if (sm.is('aborted')) throw abortedError();
 		if (!sm.is('open')) throw new StateError(TX_NOT_OPEN(sm.state));
 		if (settle !== null) throw new StateError(TX_SETTLING);
 	};
@@ -207,8 +232,41 @@ export function makeTransaction(
 		return -1;
 	};
 
+	// The latest query error, which is the reason if the server has ended the
+	// transaction.
+	let lastError: unknown;
+	const abortedError = (): TransactionError =>
+		new TransactionError(TX_ABORTED, lastError !== undefined ? { cause: lastError } : {});
+
+	const markAborted = (): void => {
+		sm.to('aborted');
+		popTo(0, 'rolled-back');
+	};
+
+	// Runs when an operation's turn on the connection comes — the last moment
+	// before it is sent, when everything ahead of it has settled.
+	const { runner: liveRunner, exclusive } = pinned.scope(() => {
+		if (sm.is('open') && !connection.inTransaction) markAborted();
+		if (sm.is('aborted')) throw abortedError();
+	});
+
 	// Callable + `.unsafe`, both gated by assertOpen() inside makeSqlTag.
-	const tx = makeSqlTag(runner, assertOpen) as Transaction;
+	const tx = makeSqlTag({
+		run(req, signal) {
+			const events = liveRunner.run(req, signal);
+			return (async function* () {
+				try {
+					yield* events;
+				} catch (err) {
+					if (!sm.is('aborted')) lastError = err;
+					throw err;
+				} finally {
+					// Update `state` now rather than at the next call.
+					if (sm.is('open') && !connection.inTransaction) markAborted();
+				}
+			})();
+		},
+	}, assertOpen) as Transaction;
 
 	tx.savepoint = async function savepoint(): Promise<Savepoint> {
 		assertOpen();
@@ -282,35 +340,53 @@ export function makeTransaction(
 	// rollback by disposal. The wire op is serialised behind any in-flight
 	// query; one stack-clear then settles every open savepoint (no per-mark
 	// cascade — marks kept on commit, discarded on rollback).
+	//
+	// If the wire op fails, nobody knows whether the server still has the
+	// transaction open, so `letGo` decides from what the connection reports.
 	const finalise = (
 		wire: () => Promise<void>,
-		settled: Exclude<TransactionState, 'open'>,
+		settled: 'committed' | 'rolled-back',
 	): Promise<void> => {
 		if (settle !== null) return settle;
 		settle = (async () => {
 			try {
-				await exclusive(wire);
-				sm.to(settled);
+				await wire();
+				if (!sm.is('aborted')) sm.to(settled);
+			} catch (err) {
+				if (!sm.is('aborted')) {
+					lastError = err;
+					sm.to('aborted');
+				}
+				throw err;
 			} finally {
-				popTo(0, settled === 'committed' ? 'released' : 'rolled-back');
-				await release().catch(swallow);
+				popTo(0, sm.is('committed') ? 'released' : 'rolled-back');
+				await letGo(source);
 			}
 		})();
 		return settle;
 	};
 
 	tx.commit = function commit(): Promise<void> {
-		return finalise(() => connection.commit(), 'committed');
+		return finalise(() => exclusive(() => connection.commit()), 'committed');
 	};
 
+	// The outcome that rollback() asks for is already there when the server
+	// has ended the transaction, so it succeeds without a wire op.
 	tx.rollback = function rollback(): Promise<void> {
-		return finalise(() => connection.rollback(), 'rolled-back');
+		return finalise(() => pinned.exclusive(async () => {
+			if (sm.is('aborted')) return;
+			if (connection.inTransaction) await connection.rollback();
+			else markAborted();
+		}), 'rolled-back');
 	};
 
 	tx[Symbol.asyncDispose] = function dispose(): Promise<void> {
 		// Already settling/settled → await that (the caller owns any error).
 		// Otherwise fall-through-without-commit defaults to rollback (ADR-0006).
-		return settle !== null ? settle.catch(swallow) : tx.rollback();
+		// A ROLLBACK that fails is not reported: the connection is closed, so
+		// the server rolls back anyway, and the rejection would only wrap the
+		// error that ended the scope in a SuppressedError.
+		return (settle ?? tx.rollback()).catch(swallow);
 	};
 
 	Object.defineProperty(tx, 'state', {
@@ -321,31 +397,26 @@ export function makeTransaction(
 }
 
 // Open a top-level transaction over an obtained connection: `BEGIN
-// TRANSACTION`, then wrap. BEGIN is serialised through `exclusive` so it
-// queues behind any in-flight query on a reserved connection. On BEGIN
-// failure the connection is released (a pooled release; a no-op for a
-// reserved connection) so nothing leaks.
-async function beginTransaction(
-	connection: Connection,
-	runner: RequestRunner,
-	exclusive: Exclusive,
-	release: () => Promise<void>,
-	level: IsolationLevel,
-): Promise<Transaction> {
+// TRANSACTION`, then wrap. BEGIN is serialised through the queue so it waits
+// for any in-flight query on a reserved connection. On BEGIN failure the
+// connection is let go, so nothing leaks.
+async function beginTransaction(source: TxConnection, level: IsolationLevel): Promise<Transaction> {
+	const { connection, pinned } = source;
+	let begun = false;
 	try {
-		await exclusive(() => connection.beginTransaction({ isolationLevel: level }));
-		return makeTransaction(connection, runner, exclusive, release);
+		await pinned.exclusive(async () => {
+			if (connection.inTransaction) throw new StateError(TX_ALREADY_OPEN);
+			begun = true;
+			await connection.beginTransaction({ isolationLevel: level });
+		});
+		return makeTransaction(source);
 	} catch (err) {
-		await release().catch(swallow);
+		// Only a transaction that this call may have left open is a reason to
+		// close the connection.
+		if (begun) await letGo(source);
+		else await source.release().catch(swallow);
 		throw err;
 	}
-}
-
-interface TxConnection {
-	readonly connection: Connection
-	readonly runner: RequestRunner
-	readonly exclusive: Exclusive
-	release(): Promise<void>
 }
 
 // Shared builder over a connection source — the only difference between
@@ -362,8 +433,7 @@ function makeBuilder(
 	const start = (): Promise<Transaction> => {
 		if (started !== undefined) return started;
 		started = (async () => {
-			const { connection, runner, exclusive, release } = await source(abortSignal);
-			return beginTransaction(connection, runner, exclusive, release, perCallLevel ?? defaultLevel);
+			return beginTransaction(await source(abortSignal), perCallLevel ?? defaultLevel);
 		})();
 		return started;
 	};
@@ -401,12 +471,11 @@ export function makeTransactionBuilder(
 ): SqlTransactionBuilder {
 	return makeBuilder(async (signal) => {
 		const pooled = await acquire(signal);
-		const pinned = pinnedConnection(pooled.connection);
 		return {
 			connection: pooled.connection,
-			runner: pinned.runner,
-			exclusive: pinned.exclusive,
+			pinned: pinnedConnection(pooled.connection),
 			release: () => pooled.release(),
+			discard: () => pooled.destroy(),
 		};
 	}, defaultLevel);
 }
@@ -414,22 +483,22 @@ export function makeTransactionBuilder(
 /**
  * Build a {@link SqlTransactionBuilder} over an already-held reserved
  * connection (`sql.acquire()`'s `ReservedConn`). Shares the reserved
- * connection AND its FIFO queue — `runner` for queries, `exclusive` for
- * control ops — so transaction work and bare reserved-connection queries
- * all serialise on one queue. Its `release` is a **no-op**: the
+ * connection AND its FIFO queue, so transaction work and bare
+ * reserved-connection queries all serialise on one queue. Its `release` is a **no-op**: the
  * `ReservedConn` owns the connection's pool lifecycle, so committing or
- * rolling back the transaction must not return it to the pool.
+ * rolling back the transaction must not return it to the pool. `discard`
+ * ends the `ReservedConn` too.
  */
 export function makeReservedTransactionBuilder(
 	connection: Connection,
-	runner: RequestRunner,
-	exclusive: Exclusive,
+	pinned: PinnedConnection,
+	discard: () => Promise<void>,
 	defaultLevel: IsolationLevel,
 ): SqlTransactionBuilder {
 	return makeBuilder(async () => ({
 		connection,
-		runner,
-		exclusive,
+		pinned,
 		release: async () => { /* no-op — the ReservedConn owns the connection */ },
+		discard,
 	}), defaultLevel);
 }

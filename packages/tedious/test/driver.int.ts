@@ -25,6 +25,7 @@ import {
 	MssqlError,
 	QueryError,
 	StateError,
+	TransactionError,
 } from '@tediousjs/mssql-core';
 import { tediousDriver } from '../src/index.js';
 import { type IntegrationConfig, requireIntegrationConfig } from './integration.js';
@@ -1349,6 +1350,70 @@ describe('tediousDriver — lost connection (integration)', { timeout: 30_000 },
 		await client.close();
 		await connected;
 		assert.equal(client.state, 'destroyed');
+	});
+});
+
+// ─── Transactions that the server ends ──────────────────────────────────────
+
+describe('tediousDriver — transaction ended by the server (integration)', { timeout: 30_000 }, () => {
+	test('XACT_ABORT: later work does not commit on its own', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		await using conn = await client.sql.acquire();
+		await conn`CREATE TABLE #aborted (n int PRIMARY KEY)`.run();
+		await conn`SET XACT_ABORT ON`.run();
+		const tx = await conn.transaction();
+		await tx`INSERT #aborted VALUES (1)`.run();
+		await assert.rejects(() => tx`INSERT #aborted VALUES (1)`.run(), ConstraintError);
+		assert.equal(tx.state, 'aborted');
+		await assert.rejects(
+			async () => { await tx`INSERT #aborted VALUES (2)`.run(); },
+			(err) => err instanceof TransactionError && err.cause instanceof ConstraintError,
+		);
+		await assert.rejects(() => tx.commit(), TransactionError);
+		assert.deepEqual(await conn`SELECT n FROM #aborted`, [], 'nothing should have been committed');
+
+		await using again = await conn.transaction();
+		await again`INSERT #aborted VALUES (3)`.run();
+		await again.commit();
+		assert.deepEqual(await conn`SELECT n FROM #aborted`, [{ n: 3 }], 'the connection should still work');
+	});
+
+	test('cancelling a query under XACT_ABORT ends the transaction', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		await using conn = await client.sql.acquire();
+		await conn`CREATE TABLE #cancelled (n int)`.run();
+		await conn`SET XACT_ABORT ON`.run();
+		await using tx = await conn.transaction();
+		await tx`INSERT #cancelled VALUES (1)`.run();
+		const q = tx`WAITFOR DELAY '00:00:20'`;
+		const cancelled = assert.rejects(q.run(), AbortError);
+		await delay(200);
+		await q.cancel();
+		await cancelled;
+		await assert.rejects(async () => { await tx`INSERT #cancelled VALUES (2)`.run(); });
+		await tx.rollback();
+		assert.deepEqual(await conn`SELECT n FROM #cancelled`, [], 'nothing should have been committed');
+	});
+
+	test('a savepoint rollback does not look like the end of the transaction', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		await using tx = await client.sql.transaction();
+		const sp = await tx.savepoint();
+		await sp.rollback();
+		assert.deepEqual(await tx`SELECT @@TRANCOUNT AS n`, [{ n: 1 }]);
+		assert.equal(tx.state, 'open');
+		await tx.commit();
+	});
+
+	test('releasing a connection with an open transaction does not affect its next user', async () => {
+		await using client = await makeClient(requireIntegrationConfig()).connect();
+		const conn = await client.sql.acquire();
+		await conn.transaction();
+		await conn.release();
+		await using tx = await client.sql.transaction();
+		assert.deepEqual(await tx`SELECT @@TRANCOUNT AS n`, [{ n: 1 }], 'the old transaction should be gone');
+		await tx.commit();
+		assert.deepEqual(await client.sql`SELECT @@TRANCOUNT AS n`, [{ n: 0 }]);
 	});
 });
 

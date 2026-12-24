@@ -14,9 +14,11 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import {
 	type IsolationLevel,
+	QueryError,
 	type Savepoint,
 	makePoolBoundSqlTag,
 	StateError,
+	TransactionError,
 } from '../../src/index.js';
 import { fakeConnection, fakePool } from '../support/fakes.js';
 
@@ -28,7 +30,7 @@ const makePool = (defaultLevel?: IsolationLevel) => {
 	// rather than being silently masked. Each op holds the connection across
 	// one microtask — long enough for a racing caller to be caught.
 	const conn = fakeConnection({ detectOverlap: true });
-	const { pool, release } = fakePool(conn);
+	const { pool, release, destroyConnection } = fakePool(conn);
 	const sql = makePoolBoundSqlTag(
 		{
 			run(req, signal) {
@@ -43,7 +45,7 @@ const makePool = (defaultLevel?: IsolationLevel) => {
 		(signal) => pool.acquire(signal),
 		defaultLevel,
 	);
-	return { sql, conn, pool, release };
+	return { sql, conn, pool, release, destroyConnection };
 };
 
 // ─── sql.transaction() — builder + Transaction shape ───────────────────────
@@ -613,6 +615,158 @@ describe('Transaction — concurrency safety', () => {
 		await committed;
 		assert.equal(conn.commit.mock.callCount(), 1, 'commit should run once the query settled');
 		assert.equal(conn.execute.mock.callCount(), 1);
+		assert.equal(tx.state, 'committed');
+	});
+});
+
+// ─── The server ends the transaction ────────────────────────────────────────
+
+describe('Transaction — ended by the server', { timeout: 5_000 }, () => {
+	const deadlock = new QueryError('deadlock victim', { number: 1205, state: 1, severity: 13 });
+
+	// A pool whose next query fails and rolls the transaction back.
+	const makeAborting = () => {
+		const made = makePool();
+		const abortNext = (error: Error | null = deadlock): void => {
+			made.conn.execute.mock.mockImplementationOnce(() => (async function* () {
+				await Promise.resolve();
+				made.conn.inTransaction = false;
+				if (error !== null) throw error;
+				yield { kind: 'done' } as const;
+			})());
+		};
+		return { ...made, abortNext };
+	};
+
+	const isAborted = (err: unknown): boolean => {
+		assert.ok(err instanceof TransactionError, 'the error should be a TransactionError');
+		assert.equal(err.cause, deadlock, 'the cause should be the error that ended the transaction');
+		return true;
+	};
+
+	test('later work and commit() reject with the server error as the cause', async () => {
+		const { sql, conn, abortNext, release } = makeAborting();
+		const tx = await sql.transaction();
+		abortNext();
+		await assert.rejects(() => tx`UPDATE t`.run(), deadlock);
+		assert.equal(tx.state, 'aborted');
+		await assert.rejects(async () => { await tx`INSERT t`.run(); }, isAborted);
+		await assert.rejects(() => tx.savepoint(), isAborted);
+		await assert.rejects(() => tx.commit(), isAborted);
+		assert.equal(conn.execute.mock.callCount(), 1, 'the INSERT should not be sent in autocommit mode');
+		assert.equal(conn.commit.mock.callCount(), 0, 'no COMMIT should be sent');
+		assert.equal(release.mock.callCount(), 1, 'commit() should give the connection back');
+	});
+
+	test('rollback() and disposal succeed without a wire op', async () => {
+		const { sql, conn, abortNext, release } = makeAborting();
+		{
+			await using tx = await sql.transaction();
+			abortNext();
+			await assert.rejects(() => tx`UPDATE t`.run(), deadlock);
+		}
+		assert.equal(conn.rollback.mock.callCount(), 0, 'no ROLLBACK should be sent');
+		assert.equal(release.mock.callCount(), 1, 'disposal should give the connection back');
+	});
+
+	test('work queued before the failure is not sent', async () => {
+		const { sql, conn, abortNext } = makeAborting();
+		await using tx = await sql.transaction();
+		abortNext();
+		const [first, second] = await Promise.allSettled([tx`UPDATE t`.run(), tx`INSERT t`.run()]);
+		assert.equal(first.status, 'rejected');
+		assert.ok(second.status === 'rejected' && isAborted(second.reason));
+		assert.equal(conn.execute.mock.callCount(), 1, 'the queued INSERT should not be sent');
+	});
+
+	test('a ROLLBACK in the SQL text aborts the transaction, with no cause', async () => {
+		const { sql, abortNext } = makeAborting();
+		await using tx = await sql.transaction();
+		abortNext(null);
+		await tx.unsafe('ROLLBACK').run();
+		assert.equal(tx.state, 'aborted');
+		await assert.rejects(() => tx.commit(), (err) => err instanceof TransactionError && err.cause === undefined);
+	});
+
+	test('a query on the ReservedConn that ends the transaction aborts it', async () => {
+		const { sql, conn: backend, abortNext } = makeAborting();
+		await using conn = await sql.acquire();
+		await using tx = await conn.transaction();
+		abortNext();
+		await assert.rejects(() => conn`UPDATE t`.run(), deadlock);
+		await assert.rejects(async () => { await tx`INSERT t`.run(); }, TransactionError);
+		assert.equal(backend.execute.mock.callCount(), 1, 'the INSERT should not be sent');
+	});
+
+	test('a failed query that leaves the transaction open does not abort it', async () => {
+		const { sql, conn } = makePool();
+		const tx = await sql.transaction();
+		// eslint-disable-next-line require-yield
+		conn.execute.mock.mockImplementationOnce(() => (async function* () { throw new Error('duplicate key'); })());
+		await assert.rejects(() => tx`INSERT t`.run(), /duplicate key/);
+		assert.equal(tx.state, 'open');
+		await tx.commit();
+		assert.equal(tx.state, 'committed');
+	});
+});
+
+// ─── Control ops that fail ──────────────────────────────────────────────────
+
+describe('Transaction — failed BEGIN, COMMIT and ROLLBACK', { timeout: 5_000 }, () => {
+	for (const op of ['commit', 'rollback'] as const) {
+		test(`a failed ${op}() closes the connection instead of releasing it`, async () => {
+			const { sql, conn, release, destroyConnection } = makePool();
+			const failure = new TransactionError(`${op} failed`);
+			conn[op === 'commit' ? 'failCommit' : 'failRollback'] = failure;
+			const tx = await sql.transaction();
+			await assert.rejects(() => tx[op](), failure);
+			assert.equal(tx.state, 'aborted', 'the transaction should not stay open');
+			assert.equal(destroyConnection.mock.callCount(), 1, 'the connection should be closed');
+			assert.equal(release.mock.callCount(), 0, 'the connection should not go back to the pool');
+		});
+	}
+
+	test('a failed rollback in disposal does not hide the error that ended the scope', async () => {
+		const { sql, conn, destroyConnection } = makePool();
+		conn.failRollback = new TransactionError('rollback failed');
+		const original = new Error('from the caller');
+		await assert.rejects(async () => {
+			await using _tx = await sql.transaction();
+			throw original;
+		}, original);
+		assert.equal(destroyConnection.mock.callCount(), 1, 'the connection should be closed');
+	});
+
+	test('a failed commit on a ReservedConn ends the ReservedConn', async () => {
+		const { sql, conn: backend, release, destroyConnection } = makePool();
+		backend.failCommit = new TransactionError('commit failed');
+		await using conn = await sql.acquire();
+		const tx = await conn.transaction();
+		await assert.rejects(() => tx.commit(), /commit failed/);
+		assert.equal(conn.released, true, 'nothing more should run on the connection');
+		assert.throws(() => conn`SELECT 1`, StateError);
+		assert.equal(destroyConnection.mock.callCount(), 1, 'the connection should be closed');
+		assert.equal(release.mock.callCount(), 0, 'the connection should not go back to the pool');
+	});
+
+	test('a BEGIN that fails after the server began the transaction closes the connection', async () => {
+		const { sql, conn, release, destroyConnection } = makePool();
+		conn.beginTransaction.mock.mockImplementationOnce(async () => {
+			conn.inTransaction = true;
+			throw new TransactionError('connection timed out');
+		});
+		await assert.rejects(async () => { await sql.transaction(); }, /timed out/);
+		assert.equal(destroyConnection.mock.callCount(), 1, 'the connection should be closed');
+		assert.equal(release.mock.callCount(), 0, 'the connection should not go back to the pool');
+	});
+
+	test('a second transaction on a ReservedConn rejects and leaves the first one open', async () => {
+		const { sql, conn: backend } = makePool();
+		await using conn = await sql.acquire();
+		const tx = await conn.transaction();
+		await assert.rejects(async () => { await conn.transaction(); }, StateError);
+		assert.equal(backend.beginTransaction.mock.callCount(), 1, 'the second BEGIN should not be sent');
+		await tx.commit();
 		assert.equal(tx.state, 'committed');
 	});
 });

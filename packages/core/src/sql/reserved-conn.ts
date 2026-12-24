@@ -126,12 +126,15 @@ export function makeReservedConn(
 	defaultIsolationLevel: IsolationLevel = DEFAULT_ISOLATION_LEVEL,
 ): ReservedConn {
 	let released = false;
-	const pinned = pinnedConnection(pooled.connection);
 	// One guard for the whole scope: the tag's callable + `.unsafe` (baked in
-	// by makeSqlTag) and `.transaction()` all reject once released.
+	// by makeSqlTag) and `.transaction()` all reject once released. The queue
+	// checks it too, so nothing that was still waiting — or that belongs to a
+	// transaction opened on this connection — reaches a connection that the
+	// pool may already have given to someone else.
 	const guard = (): void => {
 		if (released) throw new StateError(RELEASED);
 	};
+	const pinned = pinnedConnection(pooled.connection, guard);
 
 	const conn = makeSqlTag(pinned.runner, guard) as ReservedConn;
 	conn.transaction = function transaction(): SqlTransactionBuilder {
@@ -169,9 +172,10 @@ export function makeReservedConn(
  * via {@link PinnedConnection.exclusive}. Each waits for the previous to
  * settle; none overlaps another.
  *
- * A failing operation does NOT poison the queue — the chain
- * `await prev.catch(swallow)` waits for settlement (success OR failure)
- * and lets the next proceed cleanly.
+ * A failing operation does NOT poison the queue — each barrier only ever
+ * resolves, whether its operation succeeded or failed, and the next one
+ * proceeds cleanly. A query that is cancelled while it waits rejects at
+ * once instead of waiting for the operations ahead of it.
  */
 export interface PinnedConnection {
 	/** FIFO-serialised {@link RequestRunner} for tag queries. */
@@ -191,10 +195,12 @@ export interface PinnedConnection {
  * (rather than file-private) so the transaction / savepoint scopes — which
  * also pin one connection for their duration — share the same FIFO queue
  * rather than re-implementing it.
+ *
+ * `guard`, when given, runs when an operation's turn comes and may throw to
+ * refuse it.
  */
-export function pinnedConnection(connection: Connection): PinnedConnection {
+export function pinnedConnection(connection: Connection, guard?: () => void): PinnedConnection {
 	let lastSettled: Promise<void> = Promise.resolve();
-	const swallow = (): void => { /* deliberate: prior errors don't poison the queue */ };
 
 	// Reserve the next slot in the FIFO chain: capture the predecessor to
 	// await, publish a fresh barrier for the successor, and return the `done`
@@ -212,13 +218,17 @@ export function pinnedConnection(connection: Connection): PinnedConnection {
 			run(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
 				const { prev, done } = reserve();
 				return (async function* () {
+					let ourTurn = false;
 					try {
-						await prev.catch(swallow);
-						for await (const ev of connection.execute(req, signal)) {
-							yield ev;
-						}
+						await waitForTurn(prev, signal);
+						ourTurn = true;
+						guard?.();
+						yield* connection.execute(req, signal);
 					} finally {
-						done();
+						// Cancelled while queued: the connection is still busy, so
+						// the next operation must go on waiting for `prev`.
+						if (ourTurn) done();
+						else void prev.then(done);
 					}
 				})();
 			},
@@ -226,11 +236,25 @@ export function pinnedConnection(connection: Connection): PinnedConnection {
 		async exclusive<T>(op: () => Promise<T>): Promise<T> {
 			const { prev, done } = reserve();
 			try {
-				await prev.catch(swallow);
+				await prev;
+				guard?.();
 				return await op();
 			} finally {
 				done();
 			}
 		},
 	};
+}
+
+// Wait for the previous operation, or reject as soon as `signal` aborts.
+// Without this, cancelling a queued query would wait for the query ahead of
+// it — and never settle if the caller is itself reading that query's rows.
+function waitForTurn(prev: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+	if (signal === undefined) return prev;
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const onAbort = (): void => { reject(signal.reason); };
+	if (signal.aborted) onAbort();
+	else signal.addEventListener('abort', onAbort, { once: true });
+	void prev.then(resolve);
+	return promise.finally(() => { signal.removeEventListener('abort', onAbort); });
 }

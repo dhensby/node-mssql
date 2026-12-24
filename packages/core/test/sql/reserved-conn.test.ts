@@ -16,6 +16,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+	AbortError,
 	type ResultEvent,
 	makePoolBoundSqlTag,
 	StateError,
@@ -355,5 +356,70 @@ describe('ReservedConn — .transaction()', () => {
 		await tx.commit();
 		await conn.release();
 		assert.throws(() => conn`SELECT 1`, StateError);
+	});
+});
+
+// ─── A scope never touches a connection it no longer holds ─────────────────
+
+describe('ReservedConn — queue and release', { timeout: 5_000 }, () => {
+	test('a Query built before release() and awaited after it rejects without running', async () => {
+		const { sql, conn: backend } = makePool();
+		const conn = await sql.acquire();
+		const q = conn`SELECT 1`;
+		await conn.release();
+		await assert.rejects(async () => { await q; }, StateError);
+		assert.equal(backend.execute.mock.callCount(), 0, 'nothing should run on the released connection');
+	});
+
+	test('a transaction on the ReservedConn cannot run after release()', async () => {
+		const { sql, conn: backend } = makePool();
+		const conn = await sql.acquire();
+		const tx = await conn.transaction();
+		await conn.release();
+		await assert.rejects(async () => { await tx`SELECT 1`; }, StateError);
+		await assert.rejects(() => tx.commit(), StateError);
+		assert.equal(backend.execute.mock.callCount(), 0, 'no query should run on the released connection');
+		assert.equal(backend.commit.mock.callCount(), 0, 'no COMMIT should run on the released connection');
+	});
+
+	test('cancelling a queued query does not wait for the query ahead of it', async () => {
+		const { sql, conn: backend } = makePool([
+			[
+				{ kind: 'metadata', columns: [{ name: 'n' }] },
+				{ kind: 'row', values: [1] },
+				{ kind: 'row', values: [2] },
+				{ kind: 'done' },
+			],
+		]);
+		await using conn = await sql.acquire();
+		const seen: unknown[] = [];
+		for await (const row of conn`SELECT first`) {
+			seen.push(row);
+			if (seen.length > 1) continue;
+			const queued = conn`SELECT queued`;
+			const result = assert.rejects(async () => { await queued; }, AbortError);
+			await new Promise((resolve) => { setImmediate(resolve); });
+			await queued.cancel();
+			await result;
+		}
+		assert.equal(seen.length, 2, 'the running query should be unaffected');
+		assert.equal(backend.execute.mock.callCount(), 1, 'the cancelled query should never run');
+	});
+
+	test('the operation after a cancelled one still waits for the running query', async () => {
+		const { sql, conn: backend } = makePool();
+		const finishFirst = backend.holdNextExecute();
+		await using conn = await sql.acquire();
+		const first = conn`SELECT first`.run();
+		const second = conn`SELECT second`;
+		const secondResult = assert.rejects(() => second.run(), AbortError);
+		const third = conn`SELECT third`.run();
+		await second.cancel();
+		await secondResult;
+		await new Promise((resolve) => { setImmediate(resolve); });
+		assert.equal(backend.execute.mock.callCount(), 1, 'the third query should not overlap the first');
+		finishFirst();
+		await Promise.all([first, third]);
+		assert.equal(backend.execute.mock.callCount(), 2, 'the third query should run once the first has ended');
 	});
 });

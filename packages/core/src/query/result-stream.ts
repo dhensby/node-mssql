@@ -313,11 +313,11 @@ export class ResultStream {
 	// lifetime.
 	#ensureRunnerIter(): AsyncIterator<ResultEvent> {
 		if (this.#runnerIter !== null) return this.#runnerIter;
+		const signal = this.#composedSignal();
+		const iter = this.#runner.run(this.#request, signal)[Symbol.asyncIterator]();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#terminationPromise = promise;
 		this.#terminationResolve = resolve;
-		const signal = this.#composedSignal();
-		const iter = this.#runner.run(this.#request, signal)[Symbol.asyncIterator]();
 		this.#runnerIter = iter;
 		const onAbort = (): void => { void this.#endRunner(iter); };
 		signal.addEventListener('abort', onAbort, { once: true });

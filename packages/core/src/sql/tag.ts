@@ -24,7 +24,7 @@
  * `Savepoint` scopes) by binding to the appropriate `RequestRunner`.
  */
 
-import type { ParamBinding } from '../driver/index.js';
+import type { ExecuteRequest, ParamBinding, ResultEvent } from '../driver/index.js';
 import { Query } from '../query/index.js';
 import type { RequestRunner } from '../query/index.js';
 
@@ -68,10 +68,14 @@ export interface SqlTag {
  * throw to reject use in the current scope state. This is how the scope
  * wrappers reject queries after a `ReservedConn` is released or on a
  * settled `Transaction` — without each re-implementing the callable +
- * `.unsafe` pair around the same check. The pool-bound tag passes no
- * guard; its state gate lives in the runner.
+ * `.unsafe` pair around the same check. It runs again when the Query
+ * executes: a Query is lazy, so it can be built in an open scope and
+ * awaited after the scope has given its connection back. The pool-bound
+ * tag passes no guard; its state gate lives in the runner.
  */
-export function makeSqlTag(runner: RequestRunner, guard?: () => void): SqlTag {
+export function makeSqlTag(scopeRunner: RequestRunner, guard?: () => void): SqlTag {
+	const runner = guard === undefined ? scopeRunner : guardedRunner(scopeRunner, guard);
+
 	function sql<T>(
 		strings: TemplateStringsArray,
 		...values: unknown[]
@@ -123,4 +127,17 @@ export function makeSqlTag(runner: RequestRunner, guard?: () => void): SqlTag {
 	const tag = sql as SqlTag;
 	tag.unsafe = unsafe;
 	return tag;
+}
+
+// Checks the scope at execution time. `run` is called inside the generator,
+// so a rejected Query never takes a place in the scope's FIFO queue.
+function guardedRunner(inner: RequestRunner, guard: () => void): RequestRunner {
+	return {
+		run(req: ExecuteRequest, signal?: AbortSignal): AsyncIterable<ResultEvent> {
+			return (async function* () {
+				guard();
+				yield* inner.run(req, signal);
+			})();
+		},
+	};
 }

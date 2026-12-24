@@ -26,7 +26,9 @@
  *   cancel-then-settle ordering (ADR-0023): the surrounding poolRunner's
  *   `await using pooled` disposal must not release the connection until the
  *   driver has settled the cancel response, otherwise `Connection.reset()`
- *   runs on top of an unsettled cancel.
+ *   runs on top of an unsettled cancel. An abort ends the runner even when
+ *   no read is pending: a consumer that is busy between rows leaves the
+ *   generators parked at `yield`, where the signal alone wakes nothing.
  *
  * It yields RAW `ResultEvent`s — row shaping (object vs `.raw()` tuple) and
  * single-consumption gating live in the `Query` handle and in `Rowsets`,
@@ -36,6 +38,7 @@
  */
 
 import type { ColumnMetadata, ExecuteRequest, ResultEvent } from '../driver/index.js';
+import { AbortError, abortErrorFromSignal, TimeoutError } from '../errors/index.js';
 import type { EnvChange, InfoMessage, QueryMeta } from './meta.js';
 import type { RequestRunner } from './runner.js';
 
@@ -96,6 +99,17 @@ export class ResultStream {
 	// top of an unsettled cancel.
 	#terminationPromise: Promise<void> | null = null;
 	#terminationResolve: (() => void) | null = null;
+	// Detaches the abort listener that ends the runner. Set while a runner
+	// iterator is live, so a long-lived consumer signal doesn't retain
+	// finished streams.
+	#detachAbort: (() => void) | null = null;
+	// Whether the runner has produced any event. Decides the `phase` of an
+	// abort error: before the first event we can't tell if the server had
+	// started on the request.
+	#responded = false;
+	// The error a cancelled stream settles with. Built once, so every
+	// surface (terminal, `columns()`) rejects with the same object.
+	#abortError: AbortError | TimeoutError | null = null;
 
 	// Single shared runner iterator — both the shape-only pump (for
 	// `columns()`) and the row-terminal stream consumer pull from this.
@@ -217,36 +231,8 @@ export class ResultStream {
 			this.#ownAbortController = new AbortController();
 		}
 		if (!this.#ownAbortController.signal.aborted) {
+			// Runs `#endRunner` synchronously when a stream is in flight.
 			this.#ownAbortController.abort();
-		}
-
-		// Shape-only path: a `columns()` shape pump has paused the runner
-		// iterator and there's no terminal consuming. The signal abort alone
-		// won't wake the suspended runner generator (it's parked at `yield`,
-		// not awaiting events.on). Call `iter.return()` to abruptly terminate
-		// the generator and trigger its cleanup chain (poolRunner's `await
-		// using pooled` → release; tedious's bridge.destroy() → cancel-ack
-		// wait). The `await` is load-bearing for the cancel-then-settle order.
-		if (this.#runnerIter !== null && !this.#consuming && !this.#terminated) {
-			try {
-				await this.#runnerIter.return?.();
-			} catch {
-				// Best-effort — cleanup errors are not actionable here.
-			}
-			this.#markTerminated();
-		}
-
-		// If `columns()` was awaited but never resolved (cancel arrived before
-		// metadata), reject it with the abort reason.
-		if (this.#columnsResolve !== null && this.#firstColumns === null) {
-			const reason = this.#ownAbortController.signal.reason;
-			const err = reason instanceof Error
-				? reason
-				: new Error('Query was cancelled before column metadata arrived');
-			this.#streamError = err;
-			this.#columnsReject?.(err);
-			this.#columnsResolve = null;
-			this.#columnsReject = null;
 		}
 
 		// Await full runner-stream termination if a stream is in flight. This
@@ -265,7 +251,7 @@ export class ResultStream {
 	// Composite signal for the runner — union of the consumer-supplied
 	// signal and our own controller. Either source firing aborts the runner.
 	// Lazily built on first stream start.
-	#composedSignal(): AbortSignal | undefined {
+	#composedSignal(): AbortSignal {
 		if (this.#compositeSignal !== undefined) return this.#compositeSignal;
 		if (this.#ownAbortController === null) {
 			this.#ownAbortController = new AbortController();
@@ -274,6 +260,51 @@ export class ResultStream {
 			? AbortSignal.any([this.#signal, this.#ownAbortController.signal])
 			: this.#ownAbortController.signal;
 		return this.#compositeSignal;
+	}
+
+	// End the runner on abort, whether or not a read is pending. `return()`
+	// on an async generator parked at `yield` runs its `finally` chain at
+	// once (poolRunner's release; tedious's cancel and its ack). When a read
+	// is pending the call queues behind it, and the read itself rejects
+	// through the signal the runner was given.
+	async #endRunner(iter: AsyncIterator<ResultEvent>): Promise<void> {
+		try {
+			await iter.return?.();
+		} catch {
+			// Best-effort — cleanup errors are not actionable here.
+		}
+		if (this.#terminated) return;
+		this.#recordError(this.#cancelledError());
+		this.#markTerminated();
+	}
+
+	#cancelledError(): AbortError | TimeoutError {
+		// `#composedSignal()` always returns a signal once a stream has run.
+		return (this.#abortError ??= abortErrorFromSignal(
+			this.#composedSignal()!,
+			{ phase: this.#responded ? 'response' : 'dispatch' },
+		));
+	}
+
+	// The kernel owns the abort errors (ADR-0013 / ADR-0017): whatever the
+	// driver threw because of the abort, the consumer sees `AbortError` or
+	// `TimeoutError`. An abort error that a lower layer already stamped with
+	// a more exact phase (the pool's `pool-acquire`) is kept.
+	#settledError(err: unknown): Error {
+		if (this.#compositeSignal?.aborted !== true) return err as Error;
+		if (err instanceof AbortError || err instanceof TimeoutError) return err;
+		return this.#cancelledError();
+	}
+
+	// Store the error so that a later terminal or `columns()` call settles
+	// promptly, and reject a `columns()` call still waiting for metadata.
+	#recordError(err: Error): void {
+		this.#streamError ??= err;
+		if (this.#firstColumns === null) {
+			this.#columnsReject?.(err);
+			this.#columnsResolve = null;
+			this.#columnsReject = null;
+		}
 	}
 
 	// Lazy-initialise the shared runner iterator + termination promise. Both
@@ -285,16 +316,19 @@ export class ResultStream {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#terminationPromise = promise;
 		this.#terminationResolve = resolve;
-		this.#runnerIter = this.#runner.run(
-			this.#request,
-			this.#composedSignal(),
-		)[Symbol.asyncIterator]();
-		return this.#runnerIter;
+		const signal = this.#composedSignal();
+		const iter = this.#runner.run(this.#request, signal)[Symbol.asyncIterator]();
+		this.#runnerIter = iter;
+		const onAbort = (): void => { void this.#endRunner(iter); };
+		signal.addEventListener('abort', onAbort, { once: true });
+		this.#detachAbort = () => { signal.removeEventListener('abort', onAbort); };
+		return iter;
 	}
 
 	#markTerminated(): void {
 		if (this.#terminated) return;
 		this.#terminated = true;
+		this.#detachAbort?.();
 		this.#terminationResolve?.();
 	}
 
@@ -302,6 +336,7 @@ export class ResultStream {
 	// columns capture). Called on every event consumed from the runner
 	// regardless of which path (shape pump or terminal) drove it.
 	#observeEvent(event: ResultEvent): void {
+		this.#responded = true;
 		this.#updateTrailer(event);
 		if (event.kind === 'metadata' && this.#firstColumns === null) {
 			this.#firstColumns = event.columns;
@@ -322,6 +357,7 @@ export class ResultStream {
 			while (true) {
 				const { value, done } = await iter.next();
 				if (done) {
+					if (this.#compositeSignal?.aborted === true) throw this.#cancelledError();
 					// Stream ended without metadata — DML query, etc.
 					if (this.#firstColumns === null) {
 						this.#firstColumns = [];
@@ -343,18 +379,13 @@ export class ResultStream {
 				}
 			}
 		} catch (err) {
-			this.#streamError = err as Error;
-			if (this.#firstColumns === null) {
-				this.#columnsReject?.(err);
-				this.#columnsResolve = null;
-				this.#columnsReject = null;
-			}
+			this.#recordError(this.#settledError(err));
 			this.#markTerminated();
 		}
 	}
 
 	// Driver-stream consumer. Drains the shape-pump lookahead first (if any),
-	// then continues from the shared runner iterator. Sets `#terminated` in
+	// then continues from the shared runner iterator. Marks the stream terminated in
 	// `finally` so abnormal exits (consumer break, runner error) still mark
 	// the stream terminated for `.meta()` access. `completed` is set only on
 	// natural drain.
@@ -383,30 +414,30 @@ export class ResultStream {
 				this.#lookahead = [];
 				for (const event of buffered) {
 					yield event;
+					// The consumer may have cancelled while it held the event.
+					if (this.#compositeSignal?.aborted === true) throw this.#cancelledError();
 				}
 			}
 			// 5. Continue pulling from the shared iterator.
 			const iter = this.#ensureRunnerIter();
 			while (true) {
 				const { value, done } = await iter.next();
-				if (done) break;
+				if (done) {
+					// An ended runner is not a complete result if the stream was
+					// aborted: `#endRunner` closes it early, and a driver may
+					// end normally after a cancel. Never report that as success.
+					if (this.#compositeSignal?.aborted === true) throw this.#cancelledError();
+					break;
+				}
 				this.#observeEvent(value);
 				yield value;
 			}
 			this.#trailer.completed = true;
 		} catch (err) {
-			// Store the error so a `columns()` call AFTER a failed terminal can
-			// settle promptly. Re-reject any pending columns promise that
-			// didn't see metadata.
-			this.#streamError = err as Error;
-			if (this.#firstColumns === null) {
-				this.#columnsReject?.(err);
-				this.#columnsResolve = null;
-				this.#columnsReject = null;
-			}
-			throw err;
+			const settled = this.#settledError(err);
+			this.#recordError(settled);
+			throw settled;
 		} finally {
-			this.#markTerminated();
 			// If `columns()` was awaited but the stream ended without metadata
 			// and without error, resolve with `[]`.
 			if (
@@ -437,6 +468,9 @@ export class ResultStream {
 					// Swallow — runner cleanup errors are not actionable here.
 				}
 			}
+			// Only now has the runner released its connection, so only now may
+			// a concurrent `cancel()` resolve.
+			this.#markTerminated();
 		}
 	}
 

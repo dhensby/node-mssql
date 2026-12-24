@@ -2,6 +2,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import {
+	AbortError,
 	type EnvChange,
 	type ExecuteRequest,
 	type InfoMessage,
@@ -11,6 +12,7 @@ import {
 	type RequestRunner,
 	type ResultEvent,
 	StateError,
+	TimeoutError,
 } from '../../src/index.js';
 import { fakeRunner } from '../support/fakes.js';
 
@@ -1336,7 +1338,7 @@ describe('Query.cancel() / .dispose() — feature behaviour', () => {
 		// Yield until the consumer is parked.
 		await setImmediate();
 		await q.cancel();
-		assert.equal(await consumer, 'aborted');
+		assert.equal(await consumer, 'This operation was aborted');
 	});
 
 	test('meta() after cancel returns completed=false with partial trailer', async () => {
@@ -1367,5 +1369,173 @@ describe('Query.cancel() / .dispose() — feature behaviour', () => {
 		await consumer;
 		const meta = q.meta();
 		assert.equal(meta.completed, false, 'completed should be false on cancel');
+	});
+});
+
+// ─── Cancel while the consumer is not reading ───────────────────────────────
+//
+// A consumer that has taken a row and is doing its own work leaves every
+// generator in the chain parked at a `yield`. Aborting the signal wakes
+// nothing, so the kernel has to end the runner itself. Each test uses a
+// timeout because the failure mode is a hang.
+
+describe('Query — cancel between reads', { timeout: 5_000 }, () => {
+	const rows: ResultEvent[] = [
+		{ kind: 'metadata', columns: [{ name: 'n' }] },
+		{ kind: 'row', values: [1] },
+		{ kind: 'row', values: [2] },
+		{ kind: 'row', values: [3] },
+		{ kind: 'rowsetEnd', rowsAffected: 3 },
+		{ kind: 'done' },
+	];
+
+	test('cancel() ends the runner without another read', async () => {
+		const { runner, release } = fakeRunner(rows);
+		const q = new Query({ runner, request: stmt('q') });
+		const it = q.iterate();
+		await it.next();
+		await q.cancel();
+		assert.equal(release.mock.callCount(), 1, 'cancel() should release the connection once');
+		assert.equal(q.meta().completed, false, 'a cancelled query should not report completed');
+	});
+
+	test('the next read after cancel() rejects with AbortError', async () => {
+		const { runner } = fakeRunner(rows);
+		const q = new Query({ runner, request: stmt('q') });
+		const it = q.iterate();
+		await it.next();
+		await q.cancel();
+		await assert.rejects(() => it.next(), (err: unknown) => {
+			assert.ok(err instanceof AbortError, 'the read should reject with the kernel AbortError');
+			assert.equal(err.phase, 'response', 'the server had started to respond');
+			return true;
+		});
+	});
+
+	test('cancel() inside the loop body settles and ends the loop with AbortError', async () => {
+		const { runner, release } = fakeRunner(rows);
+		const q = new Query<{ n: number }>({ runner, request: stmt('q') });
+		const seen: number[] = [];
+		await assert.rejects(async () => {
+			for await (const row of q) {
+				seen.push(row.n);
+				await q.cancel();
+			}
+		}, AbortError);
+		assert.deepEqual(seen, [1], 'no row should arrive after the cancel');
+		assert.equal(release.mock.callCount(), 1, 'the connection should be released once');
+	});
+
+	test('dispose() after a partial read releases the connection', async () => {
+		const { runner, release } = fakeRunner(rows);
+		{
+			await using q = new Query({ runner, request: stmt('q') });
+			await q.iterate().next();
+		}
+		assert.equal(release.mock.callCount(), 1, 'scope exit should release the connection once');
+	});
+
+	test('cancel() while the terminal is parked on a buffered lookahead event', async () => {
+		const { runner, release } = fakeRunner(rows);
+		const q = new Query({ runner, request: stmt('q') });
+		await q.columns();
+		const it = q.iterate();
+		await it.next();
+		await q.cancel();
+		assert.equal(release.mock.callCount(), 1, 'cancel() should release the connection once');
+		await assert.rejects(() => it.next(), AbortError);
+	});
+
+	test('cancel() between rowsets ends a streamed .rowsets()', async () => {
+		const { runner, release } = fakeRunner([...rows.slice(0, 5), ...rows]);
+		const q = new Query({ runner, request: stmt('q') });
+		await assert.rejects(async () => {
+			for await (const rowset of q.rowsets()) {
+				for await (const _row of rowset) { /* read it all */ }
+				await q.cancel();
+			}
+		}, AbortError);
+		assert.equal(release.mock.callCount(), 1, 'the connection should be released once');
+	});
+
+	test('a consumer signal releases the connection while the consumer is idle', async () => {
+		const { runner, release } = fakeRunner(rows);
+		const ac = new AbortController();
+		const q = new Query({ runner, request: stmt('q'), signal: ac.signal });
+		const it = q.iterate();
+		await it.next();
+		ac.abort(new DOMException('too slow', 'TimeoutError'));
+		await setImmediate();
+		assert.equal(release.mock.callCount(), 1, 'the abort should release the connection without another read');
+		await assert.rejects(() => it.next(), (err: unknown) => {
+			assert.ok(err instanceof TimeoutError, 'a timeout reason should give TimeoutError');
+			assert.equal(err.cause, ac.signal.reason, 'the original reason should be the cause');
+			return true;
+		});
+	});
+
+	test('concurrent cancel() and dispose() both wait for the runner to end', async () => {
+		const { promise: cleanup, resolve: finishCleanup } = Promise.withResolvers<void>();
+		const order: string[] = [];
+		const runner: RequestRunner = {
+			run() {
+				return (async function* () {
+					try {
+						yield* rows;
+					} finally {
+						await cleanup;
+						order.push('released');
+					}
+				})();
+			},
+		};
+		const q = new Query({ runner, request: stmt('q') });
+		await q.iterate().next();
+		const both = [
+			q.cancel().then(() => order.push('cancelled')),
+			q.dispose().then(() => order.push('disposed')),
+		];
+		await setImmediate();
+		assert.deepEqual(order, [], 'neither call should settle before the runner has cleaned up');
+		finishCleanup();
+		await Promise.all(both);
+		assert.equal(order[0], 'released', 'the runner should finish first');
+	});
+
+	test('a request that the driver ends normally after cancel() still settles as cancelled', async () => {
+		const { promise: gate, resolve: finish } = Promise.withResolvers<void>();
+		const runner: RequestRunner = {
+			run() {
+				return (async function* () {
+					yield* rows.slice(0, 2);
+					await gate;
+				})();
+			},
+		};
+		const q = new Query({ runner, request: stmt('q') });
+		const all = q.all();
+		await setImmediate();
+		const cancelled = q.cancel();
+		finish();
+		await assert.rejects(() => all, AbortError);
+		await cancelled;
+		assert.equal(q.meta().completed, false, 'partial rows should not report completed');
+	});
+
+	test('an abort before any event reports the dispatch phase', async () => {
+		const runner: RequestRunner = {
+			run(_req, signal) {
+				return (async function* () {
+					signal?.throwIfAborted();
+					yield { kind: 'done' } satisfies ResultEvent;
+				})();
+			},
+		};
+		const q = new Query({ runner, request: stmt('q'), signal: AbortSignal.abort() });
+		await assert.rejects(() => q.all(), (err: unknown) => {
+			assert.ok(err instanceof AbortError, 'the terminal should reject with the kernel AbortError');
+			assert.equal(err.phase, 'dispatch', 'no response had been seen');
+			return true;
+		});
 	});
 });

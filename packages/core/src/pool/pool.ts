@@ -1,10 +1,9 @@
 /**
  * Pool port (ADR-0011).
  *
- * Types-only at v13.0 — enough to let adapters (`@tediousjs/mssql-tarn`,
- * core's own no-pool short-circuit `SingleConnection`) and third-party
- * packages type-check against the shape. Runtime (`SingleConnection`)
- * lands with the Queryable kernel (ADR-0006).
+ * This file holds the types that a pool adapter implements. Core's own
+ * implementation is the single-connection pool; `@tediousjs/mssql-tarn` and
+ * third-party packages implement the same shape.
  */
 
 import type { Connection } from '../driver/index.js';

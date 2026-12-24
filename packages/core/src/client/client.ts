@@ -255,17 +255,25 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 	// because close() is the graceful verb, whatever was in flight. If a
 	// connect is under way the pool discards its connection when it lands.
 	async #closePending(): Promise<void> {
-		this.#transitionTo('destroyed', { reason: 'drain' });
-		await this.#pool.destroy();
-		await this.#connectSettled;
+		// `finally`: a `'close'` listener that throws must not leave the pool open.
+		try {
+			this.#transitionTo('destroyed', { reason: 'drain' });
+		} finally {
+			await this.#pool.destroy();
+			await this.#connectSettled;
+		}
 	}
 
 	// `close()`'s settle op: graceful drain. `open → draining`, wait for
 	// in-flight holders to release, then `→ destroyed` (`reason: 'drain'`).
 	async #drain(): Promise<void> {
-		this.#transitionTo('draining');
+		// `finally`: a listener that throws must not leave the pool open.
 		try {
-			await this.#pool.drain();
+			try {
+				this.#transitionTo('draining');
+			} finally {
+				await this.#pool.drain();
+			}
 		} finally {
 			this.#transitionTo('destroyed', { reason: 'drain' });
 		}
@@ -277,11 +285,15 @@ export class Client extends EventEmitter<ClientEvents> implements AsyncDisposabl
 	// unblocked by `pool.destroy()`. If `close()` already reached
 	// `destroyed`, the transition is a no-op and only `pool.destroy()` runs.
 	async #forceDestroy(): Promise<void> {
-		if (!this.#sm.is('destroyed')) {
-			this.#transitionTo('destroyed', { reason: 'destroy' });
+		// `finally`: a `'close'` listener that throws must not leave the pool open.
+		try {
+			if (!this.#sm.is('destroyed')) {
+				this.#transitionTo('destroyed', { reason: 'destroy' });
+			}
+		} finally {
+			await this.#pool.destroy();
+			await this.#connectSettled;
 		}
-		await this.#pool.destroy();
-		await this.#connectSettled;
 	}
 
 	// Thread the `'close'` reason onto the edge (ADR-0024 §1), then perform

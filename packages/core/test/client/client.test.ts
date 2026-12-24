@@ -534,3 +534,17 @@ describe('Client — a connection that closes while idle', () => {
 		assert.equal(first.execute.mock.callCount(), 0, 'the closed connection should not be used');
 	});
 });
+
+describe('Client — a listener that throws', () => {
+	for (const [verb, event] of [['destroy', 'close'], ['close', 'draining']] as const) {
+		test(`${verb}() still closes the connection when a '${event}' listener throws`, async () => {
+			const connection = fakeConnection();
+			const client = createClient({ driver: fakeDriver({ connectionFactory: () => connection }), ...baseConfig });
+			await client.connect();
+			client.on(event, () => { throw new Error('from the listener'); });
+			await assert.rejects(client[verb](), /from the listener/);
+			assert.equal(connection.close.mock.callCount(), 1, 'the connection should be closed');
+			assert.equal(client.state, 'destroyed');
+		});
+	}
+});
